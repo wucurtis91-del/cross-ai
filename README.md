@@ -18,7 +18,7 @@
 
 **对话同步**（可选，`sync/ai_sync.py`）
 
-- 把三家存在本机的对话增量导出成 Markdown（`~/.cross-ai/chats/`），外加一份三家合并的 `RECENT.md`。
+- 把三家存在本机的对话增量导出成 Markdown（`~/.cross-ai/chats/`），外加一份三家合并的 `RECENT.md`。Antigravity 的 IDE 和命令行（`agy`）两边的对话都算。
 - 通过各家官方钩子：你切到另一家、发出第一句话时，把另外两家的新动态当作背景附上，不用再复述一遍。
 - 定时任务、别的 AI 调过来的对话会被认出来，不会被当成「你刚聊过」。
 
@@ -75,7 +75,9 @@ cross-ai quota
 python3 -m unittest discover -s tests -v
 ```
 
-测试用 `tests/fake_bin` 里的假 `codex` / `claude` / `agy`，不花真实额度。
+测试用 `tests/fake_bin` 里的假 `codex` / `claude` / `agy`，不花真实额度。`tests/golden/` 是 v0.1 对同一批假记录导出的 Markdown，改解析逻辑时用它保证导出一个字节都不变（确实要改导出格式时再用 `python3 tests/sync_fixtures.py regen` 重新生成）。
+
+代码结构：`skills/cross-ai/scripts/cross_ai.py` 是命令入口；`xai_common.py` 放共用的小工具（路径、配置、中英文提示、隐去密钥、文件锁）；`xai_transcripts.py` 是三家本机对话记录唯一的解析器，`sync/ai_sync.py` 和别的模块都用它；同目录下的扩展模块（`xai_transfer.py` 等）在的话会被自动加载，用 `register(sub)` 加自己的子命令。
 
 ## 已知的限制
 

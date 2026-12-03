@@ -90,6 +90,32 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(self.sync("hook", "agy", "pre", stdin=json.dumps({"conversationId": "c9", "lastUserInput": "hi"})).strip(), "{}")
         self.assertEqual(json.loads(self.sync("hook", "agy", "stop", stdin="{}")), {"decision": "allow"})
 
+    def test_antigravity_cli_conversations_are_exported(self):
+        cli = self.home / ".gemini/antigravity-cli/brain"
+        jl(cli / "cli-1/.system_generated/logs/transcript.jsonl", [
+            {"source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "2026-12-03T02:00:00Z", "content": "<USER_REQUEST>命令行里问的问题</USER_REQUEST>"},
+            {"source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": "2026-12-03T02:00:05Z", "content": "命令行里的回答"},
+        ])
+        jl(cli / "cli-2/.system_generated/logs/transcript.jsonl", [
+            {"source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "2026-12-03T02:10:00Z",
+             "content": "<USER_REQUEST>[cross-ai]（给 Antigravity：这次调用不能运行任何终端命令）\n[cross-ai] 你正被 Claude 通过命令行调用</USER_REQUEST>"},
+            {"source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": "2026-12-03T02:10:05Z", "content": "OK"},
+        ])
+        res = json.loads(self.sync("once"))
+        self.assertEqual(res["Antigravity"], 3)
+        index = (self.chats / "antigravity" / "INDEX.md").read_text()
+        self.assertIn("[命令行里问的问题]", index)
+        self.assertIn("（自动）[[cross-ai]（给 Antigravity", index)  # cross-ai 自己调过去的不算用户聊的
+        self.assertIn("命令行里的回答", (self.chats / "RECENT.md").read_text().split("## 最近的自动任务")[0])
+
+    def test_hook_runs_in_isolated_mode(self):
+        p = subprocess.run([sys.executable, "-I", str(SYNC), "hook", "claude", "prompt"], input=json.dumps({"session_id": "iso"}),
+                           capture_output=True, text=True, env=self.env, cwd=self.home, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        ctx = json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("写个排序函数", ctx)
+        self.assertNotIn("帮我看看电路题", ctx)  # 不注入自己这一家
+
     def test_hooks_silent_inside_cross_ai_callee(self):
         self.sync("once")
         out = self.sync("hook", "claude", "prompt", stdin=json.dumps({"session_id": "s2"}), env_extra={"CROSS_AI_DEPTH": "1"})

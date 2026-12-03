@@ -13,11 +13,11 @@
 """
 import argparse
 import hashlib
+import importlib
 import json
 import os
 import queue
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -29,16 +29,23 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
+HERE = Path(__file__).resolve().parent
+# 用 python3 -I 运行、或从 ~/.local/bin/cross-ai 链接运行时，脚本目录不一定在 sys.path 里
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import xai_common as xc  # noqa: E402
+from xai_common import (DEPTH_ENV, INSTALL_HINTS, MARK, child_env, detect_host, die, find_bin,  # noqa: E402,F401
+                        need, note, now_iso, run, scrub, tail)
+
 VERSION = "0.1.0"
-HOME = Path.home()
-DATA = Path(os.environ.get("CROSS_AI_HOME") or HOME / ".cross-ai").expanduser()
+HOME = xc.HOME
+DATA = xc.DATA
 LOG = DATA / "calls.jsonl"
 JOBS = DATA / "jobs"
-HERE = Path(__file__).resolve().parent
 REVIEW_SCHEMA = HERE / "review_schema.json"
 CODEXBAR_CLI = Path("/Applications/CodexBar.app/Contents/Helpers/CodexBarCLI")
-DEPTH_ENV = "CROSS_AI_DEPTH"
-MARK = "[cross-ai]"  # 发给对方的提示都以它开头；同步脚本据此认出「这不是用户亲自聊的」
+# 这些模块在的话就加载，各自用 register(sub) 加子命令；和这里同名的子命令以模块的为准
+EXTENSIONS = ("xai_transfer", "xai_quota", "xai_rules", "xai_mcp")
 INLINE_LIMIT = 120_000  # --file / --context 贴原文的总字数上限
 DIFF_INLINE_LIMIT = 80_000  # 审查时 diff 超过这么长就只给文件路径，让对方自己读
 UNTRACKED_MAX = 24_000  # 没进 git 的新文件，超过这么大只列文件名
@@ -50,108 +57,12 @@ NAMES = {"codex": "Codex", "claude": "Claude Code", "agy": "Antigravity"}
 HOST_NAMES = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity", None: "另一个 AI 助手"}
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 
-# Claude 桌面版 / Agent SDK 给子进程注入的变量：会让子进程里的 claude 走宿主的认证或极简模式，
-# 里面还有宿主的会话令牌，不该带给别家。
-HOST_ENV_RE = re.compile(r"^(CLAUDECODE|CLAUDE_CODE_\w+|CLAUDE_AGENT_SDK_\w+|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_PREVIEW_\w+)$")
-# 只收误报很少的格式：各家 API key / token 前缀、私钥块、AWS key。
-SECRET_RE = re.compile(
-    r"sk-ant-[\w-]{10,}|sk-(?:proj-)?[A-Za-z0-9_-]{32,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}"
-    r"|AIza[\w-]{30,}|ya29\.[\w-]{20,}|xox[abpr]-[\w-]{10,}|(?:sk|rk)_live_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----|-----BEGIN [A-Z ]*PRIVATE KEY-----"
-)
 # Antigravity 在 plan 模式下偶尔只交回一份「计划」，等人点 Proceed，没有真正干活
 AGY_STUB_RE = re.compile(r"\b(click|press|hit)\s+[\"'“]?proceed\b|\bshall i proceed\b|\bready to proceed\?", re.I)
 
 
-def die(msg, code=2):
-    print(f"{MARK} {msg}", file=sys.stderr)
-    sys.exit(code)
-
-
-def note(msg):
-    print(f"{MARK} {msg}", file=sys.stderr, flush=True)
-
-
-def find_bin(name):
-    found = shutil.which(name)
-    if found:
-        return found
-    for d in (HOME / ".local/bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin")):
-        if (d / name).exists():
-            return str(d / name)
-    return None
-
-
-INSTALL_HINTS = {
-    "codex": "装 Codex CLI：npm i -g @openai/codex",
-    "claude": "装 Claude Code：curl -fsSL https://claude.ai/install.sh | bash",
-    "agy": "装 Antigravity CLI：curl -fsSL https://antigravity.google/cli/install.sh | bash",
-    "git": "需要 git",
-}
-
-
-def need(name):
-    exe = find_bin(name)
-    if not exe:
-        die(f"找不到 {name}。{INSTALL_HINTS.get(name, '')}")
-    return exe
-
-
-def detect_host():
-    if os.environ.get("CLAUDECODE") or os.environ.get("CLAUDE_CODE_ENTRYPOINT"):
-        return "claude"
-    if any(k.startswith("CODEX_") and k not in ("CODEX_HOME",) for k in os.environ):
-        return "codex"
-    if any(k.startswith("ANTIGRAVITY_") for k in os.environ):
-        return "agy"
-    return None
-
-
-def child_env():
-    env = dict(os.environ)
-    inside_claude_host = "CLAUDE_CODE_ENTRYPOINT" in env
-    for k in list(env):
-        if HOST_ENV_RE.match(k):
-            env.pop(k)
-    if inside_claude_host:
-        env.pop("ANTHROPIC_BASE_URL", None)  # 桌面版的本地转发地址，子进程用不了
-    env[DEPTH_ENV] = str(int(os.environ.get(DEPTH_ENV) or 0) + 1)
-    local = str(HOME / ".local/bin")
-    if local not in env.get("PATH", "").split(os.pathsep):
-        env["PATH"] = local + os.pathsep + env.get("PATH", "")
-    return env
-
-
-def tail(text, n=1500):
-    text = (text or "").strip()
-    return text[-n:] if len(text) > n else text
-
-
-def run(cmd, stdin_text, env, cwd, timeout):
-    """跑一个子进程；超时返回 None，不抛异常。"""
-    try:
-        return subprocess.run(cmd, input=stdin_text, capture_output=True, text=True,
-                              env=env, cwd=cwd, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return None
-
-
-def scrub(text):
-    """把疑似密钥换成 [已隐去]，返回 (新文本, 替换了几处)。"""
-    return SECRET_RE.subn("[已隐去]", text)
-
-
 def log(entry):
-    try:
-        DATA.mkdir(parents=True, exist_ok=True)
-        with LOG.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
-
-
-def now_iso():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    xc.log_event(entry)
 
 
 def parse_targets(value, host):
@@ -285,7 +196,8 @@ def run_agy(prompt, o):
         cmd += ["--effort", o.effort]
     if not o.write:
         # --print 下一切终端命令都会被自动拒绝，它一试就可能交回空答案；先说清楚
-        prompt = ("（给 Antigravity：这次调用不能运行任何终端命令，试了会被拒绝。只用读文件、搜索文件的工具；"
+        # 以 MARK 开头：同步脚本靠第一行认出「这是 cross-ai 调过来的，不是用户亲自聊的」
+        prompt = (f"{MARK}（给 Antigravity：这次调用不能运行任何终端命令，试了会被拒绝。只用读文件、搜索文件的工具；"
                   "需要的材料要么已经贴在下面，要么给了文件路径。）\n" + prompt)
     with tempfile.TemporaryDirectory(prefix="cross-ai-agy-") as td:
         if len(prompt.encode("utf-8")) > AGY_ARG_LIMIT:
@@ -1049,6 +961,52 @@ def cmd_check(args):
 
 # ---------------------------------------------------------------- 入口
 
+def _drop_subcommand(sub, name):
+    """从 argparse 的子命令里去掉 name（连同它的别名），好让扩展模块用同名命令替换。"""
+    old = sub._name_parser_map.get(name)
+    if old is None:
+        return
+    names = [k for k, v in sub._name_parser_map.items() if v is old]
+    for k in names:
+        del sub._name_parser_map[k]
+    sub._choices_actions[:] = [a for a in sub._choices_actions if getattr(a, "dest", None) not in names]
+
+
+def load_extensions(sub, names=None):
+    """加载在场的扩展模块，各自 register(sub)。扩展注册的子命令和已有的同名时，替换已有的。
+    模块不存在就跳过；模块坏了只提示一句，不影响别的命令。返回加载成功的模块名。"""
+    names = EXTENSIONS if names is None else names
+    add_parser = sub.add_parser
+
+    def replacing_add_parser(name, **kw):
+        for n in (name, *kw.get("aliases", ())):
+            _drop_subcommand(sub, n)
+        return add_parser(name, **kw)
+
+    sub.add_parser = replacing_add_parser
+    loaded = []
+    try:
+        for name in names:
+            try:
+                mod = importlib.import_module(name)
+            except ModuleNotFoundError as e:
+                if e.name != name:
+                    note(f"扩展 {name} 加载失败，先跳过：{e!r}")
+                continue
+            except Exception as e:
+                note(f"扩展 {name} 加载失败，先跳过：{e!r}")
+                continue
+            if callable(getattr(mod, "register", None)):
+                try:
+                    mod.register(sub)
+                    loaded.append(name)
+                except Exception as e:
+                    note(f"扩展 {name} 注册命令出错，先跳过：{e!r}")
+    finally:
+        sub.add_parser = add_parser
+    return loaded
+
+
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "_job":
         return _job_worker(sys.argv[2])
@@ -1109,6 +1067,7 @@ def main():
     q.add_argument("--claude", action="store_true", help="也让 CodexBar 命令行读 Claude 额度")
     q.set_defaults(func=cmd_quota)
     sub.add_parser("check", help="看三家命令行装了没、登录了没").set_defaults(func=cmd_check)
+    load_extensions(sub)
     args = ap.parse_args()
     args.func(args)
 
