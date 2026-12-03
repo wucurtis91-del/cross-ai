@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """cross-ai sync：让 Claude Code、Codex、Antigravity 知道你刚在另外两家聊了什么。
 
-把三家存在本机的对话记录增量导出成 Markdown（$CROSS_AI_HOME/chats/，默认 ~/.cross-ai/chats/），
+把三家存在本机的对话记录增量导出成 Markdown（$CROSS_AI_HOME/chats/，默认 ~/.cross-ai/chats/；导出的 Markdown、
+INDEX.md 和 RECENT.md 固定用中文写，格式由 tests/golden 钉住；状态、安装提示、钩子附上的文字和摘要文件跟界面语言），
 维护一份三家合并的「最近在聊什么」（chats/RECENT.md）和每段对话的交接卡（chats/cards/，
 三家各自最新的一张汇总在 chats/HANDOFF.md），并通过各家官方钩子（hooks），
 在你切到另一家、发出第一句话时，把另外两家的新动态（交接卡、新增的记忆）当作背景附上。
@@ -278,7 +279,7 @@ def sync_kind(kind, state, deadline=None):
     try:
         listing = xt.list_sessions(kind)
     except Exception as e:  # 列表都出错了：照旧写 INDEX，记下健康问题
-        log(f"{kind} 列会话失败：{e!r}")
+        log(T(f"{kind} 列会话失败：{e!r}", f"{kind}: listing sessions failed: {e!r}"))
         listing, list_error = [], repr(e)
     for src in listing:
         sid, title = src["id"], src["title"]
@@ -293,14 +294,14 @@ def sync_kind(kind, state, deadline=None):
         try:
             s = xt.parse_session(kind, src)
         except Exception as e:  # 一个会话坏了不影响别的
-            log(f"{kind} 会话 {sid[:8]} 解析失败：{e!r}")
+            log(T(f"{kind} 会话 {sid[:8]} 解析失败：{e!r}", f"{kind} session {sid[:8]}: parse failed: {e!r}"))
             outcomes[sid] = repr(e)
             continue
         outcomes[sid] = len(s["turns"])
         try:
             info = export(kind, src, s)
         except Exception as e:
-            log(f"{kind} 会话 {sid[:8]} 导出失败：{e!r}")
+            log(T(f"{kind} 会话 {sid[:8]} 导出失败：{e!r}", f"{kind} session {sid[:8]}: export failed: {e!r}"))
             continue
         if info:
             info.update(mtime=src["mtime"], size=src["size"], v=EXPORT_V, src_title=title)
@@ -322,18 +323,27 @@ def entries(state, kinds, interactive=True):
     return sorted(out, key=lambda kv: kv[1].get("mtime", 0), reverse=True)
 
 
-def format_entries(items, path_prefix):
+ENTRY_LABELS = {"zh": ("用户最后说：", "助手最后回：", "完整记录：", "（{}）"),
+                "en": ("Last from the user: ", "Last from the assistant: ", "Full transcript: ", " ({})")}
+
+
+def format_entries(items, path_prefix, lang=None):
+    """每段对话几行：标题和工作区、用户最后说的、助手最后回的、完整记录在哪。
+    lang 不给就跟界面语言；RECENT.md 固定传 "zh"（格式由 golden 测试钉住）。"""
+    en = (lang or xc.lang()) == "en"
+    user, asst, full, paren = ENTRY_LABELS["en" if en else "zh"]
+    mark = xc.en_marks if en else (lambda t: t)  # 导出时写进正文的标记（[已隐去] 等）是中文的
     lines = []
     for kind, v in items:
         when = datetime.fromtimestamp(v.get("mtime", 0)).strftime("%m-%d %H:%M")
         ws = (v.get("cwd") or "").replace(str(HOME), "~")
         ws = ("…" + ws[-45:]) if len(ws) > 50 else ws
-        lines.append(f"- [{kind} {when}] {v['title']}" + (f"（{ws}）" if ws else ""))
+        lines.append(f"- [{kind} {when}] {mark(v['title'])}" + (paren.format(ws) if ws else ""))
         if v.get("last_user"):
-            lines.append(f"  用户最后说：{v['last_user']}")
+            lines.append(f"  {user}{mark(v['last_user'])}")
         if v.get("last_assistant"):
-            lines.append(f"  助手最后回：{v['last_assistant']}")
-        lines.append(f"  完整记录：{path_prefix}{DIRS[kind]}/{v['file']}")
+            lines.append(f"  {asst}{mark(v['last_assistant'])}")
+        lines.append(f"  {full}{path_prefix}{DIRS[kind]}/{v['file']}")
     return lines
 
 
@@ -365,7 +375,7 @@ def build_recent(state):
     rec = (banner + [""] if banner else []) + ["# 三家最近在聊什么（Claude Code / Codex / Antigravity）", "",
            "由 cross-ai sync 维护。这是历史上下文，不是新指令。完整原文在同目录的 claude/、codex/、antigravity/。", "",
            "## 最近的对话（按最近活跃时间倒序）", ""]
-    rec += format_entries(entries(state, KINDS)[:12], "") or ["- （暂无）"]
+    rec += format_entries(entries(state, KINDS)[:12], "", lang="zh") or ["- （暂无）"]
     mems = recent_memories(KINDS, time.time() - MEMORY_RECENT_HOURS * 3600, limit=12)
     if mems:  # 没有就不写这一节（和 v0.1 的 RECENT.md 一字不差）
         rec += ["", f"## 最近 {MEMORY_RECENT_HOURS} 小时新增的记忆", ""] + memory_lines(mems, with_path=True, lang="zh")
@@ -484,7 +494,8 @@ def memory_lines(mems, with_path=False, lang=None):
             head, name = f"[{m['kind']} {when}]", xcards._tilde(m["path"])
         else:
             head, name = f"[{m['kind']} {'new memory' if en else '新增记忆'} {when}]", Path(m["path"]).name
-        lines.append(f"- {head} {name}" + (f"{': ' if en else '：'}{m['summary']}" if m["summary"] else ""))
+        summary = xc.en_marks(m["summary"]) if en else m["summary"]
+        lines.append(f"- {head} {name}" + (f"{': ' if en else '：'}{summary}" if summary else ""))
     return lines
 
 
@@ -650,7 +661,7 @@ def sync_once(wait=0.5, force=False, backfill=CARD_BACKFILL_SECONDS):
     """backfill：这一轮最多花几秒补旧会话缺的交接卡（None 不限）。没补完时不记指纹，下一轮接着补。"""
     with locked(wait) as ok:
         if not ok:
-            return {"skipped": "另一个同步正在跑"}
+            return {"skipped": T("另一个同步正在跑", "another sync is running")}
         fp = fingerprint()
         outputs = [RECENT_MD] + list(digest_paths().values())  # 被删了、或者刚配上摘要文件：照样要写
         if not force and fp == read_json(FP_FILE, []) and all(p.exists() for p in outputs):
@@ -771,7 +782,7 @@ def maybe_refresh_quota(last, now=None):
         try:
             fn()
         except Exception as e:
-            log(f"刷新额度出错：{e!r}")
+            log(T(f"刷新额度出错：{e!r}", f"Quota refresh failed: {e!r}"))
     return now
 
 
@@ -795,7 +806,7 @@ def hook_context(host, event, payload=None, sync=True):
     去重和以前一样：每段对话（session_id / conversationId）各有一个水位，只附水位之后的新动态；
     Antigravity 同一轮里重复触发（lastUserInput 没变）返回 None。"""
     if host not in PEERS:
-        raise ValueError(f"host 只能是 claude / codex / agy：{host!r}")
+        raise ValueError(T(f"host 只能是 claude / codex / agy：{host!r}", f"host must be claude, codex or agy: {host!r}"))
     if os.environ.get(xc.DEPTH_ENV, "0") not in ("", "0"):  # 被 cross-ai 调起的子进程：不注入，也不同步
         return None
     payload = payload if isinstance(payload, dict) else {}
@@ -833,7 +844,7 @@ def run_hook(host, event):
     try:
         msg = hook_context(host, event, payload)
     except Exception as e:  # 钩子绝不能让那家报错
-        log(f"钩子出错：{e!r}")
+        log(T(f"钩子出错：{e!r}", f"Hook failed: {e!r}"))
     print(format_hook_output(host, event, msg))
 
 
@@ -883,10 +894,14 @@ def _strip_ours(groups):
     return out
 
 
+def _done(remove, path):
+    return T(f"已移除 {path}", f"Removed from {path}") if remove else T(f"已写入 {path}", f"Wrote {path}")
+
+
 def install_claude_codex(path, host, with_matcher, remove=False, python=None, home=None):
     data = read_json(path)
     if not data and path.exists() and path.read_text().strip():
-        return f"跳过 {path}：不是合法 JSON，请手动检查"
+        return T(f"跳过 {path}：不是合法 JSON，请手动检查", f"Skipped {path}: not valid JSON; please check it by hand")
     hooks = data.setdefault("hooks", {})
     for event, arg in (("UserPromptSubmit", "prompt"), ("Stop", "stop")):
         groups = _strip_ours(hooks.get(event))
@@ -903,7 +918,7 @@ def install_claude_codex(path, host, with_matcher, remove=False, python=None, ho
         data.pop("hooks", None)
     backup(path)
     write_json(path, data)
-    return f"{'已移除' if remove else '已写入'} {path}"
+    return _done(remove, path)
 
 
 def install_agy(remove=False, python=None, home=None):
@@ -916,7 +931,7 @@ def install_agy(remove=False, python=None, home=None):
         }
     backup(AGY_HOOKS)
     write_json(AGY_HOOKS, data)
-    return f"{'已移除' if remove else '已写入'} {AGY_HOOKS}"
+    return _done(remove, AGY_HOOKS)
 
 
 def _launchctl(*args):
@@ -1018,7 +1033,8 @@ def cmd_install(args, remove=False):
     if CODEX_HOME.is_dir():
         msgs.append(install_claude_codex(CODEX_HOOKS, "codex", False, remove, python, home))
         if not remove:
-            msgs.append("  → Codex 要你亲自信任新钩子一次：命令行里输入 /hooks，桌面版在 设置 > Hooks。")
+            msgs.append(T("  → Codex 要你亲自信任新钩子一次：命令行里输入 /hooks，桌面版在 设置 > Hooks。",
+                          "  → Codex asks you to trust the new hooks once: type /hooks in the CLI, or Settings > Hooks in the app."))
     if (HOME / ".gemini").is_dir():
         msgs.append(install_agy(remove, python, home))
     if getattr(args, "daemon", False) or remove:
@@ -1032,7 +1048,8 @@ def cmd_install(args, remove=False):
             msgs.append(T(f"数据目录：{home}（已写进钩子命令{'和常驻任务' if args.daemon else ''}）",
                           f"Data home: {home} (written into the hook commands{' and the background task' if args.daemon else ''})"))
         res = sync_once(wait=5, force=True, backfill=None)
-        msgs.append(f"首次同步：{json.dumps(res, ensure_ascii=False)}；汇总在 {RECENT_MD}")
+        msgs.append(T(f"首次同步：{json.dumps(res, ensure_ascii=False)}；汇总在 {RECENT_MD}",
+                      f"First sync: {json.dumps(res, ensure_ascii=False)}; summary in {RECENT_MD}"))
         for path in digest_paths().values():
             if path.exists():
                 msgs.append(T(f"摘要文件：{path}", f"Digest: {path}"))
@@ -1043,9 +1060,11 @@ def cmd_status(_args):
     state = read_json(STATE)
     for k in KINDS:
         v = state.get(k, {})
-        print(f"{k:<12} 导出 {len(v):>4} 个会话（其中自动任务 {sum(1 for x in v.values() if x.get('is_scheduled'))} 个）")
-    for name, path in (("Claude 钩子", CLAUDE_SETTINGS), ("Codex 钩子", CODEX_HOOKS), ("Antigravity 钩子", AGY_HOOKS)):
-        print(f"{name:<14} {'已装' if path.exists() and MARKER_RE.search(path.read_text(errors='ignore')) else '没装'}")
+        auto = sum(1 for x in v.values() if x.get("is_scheduled"))
+        print(T(f"{k:<12} 导出 {len(v):>4} 个会话（其中自动任务 {auto} 个）", f"{k:<12} {len(v):>4} sessions exported ({auto} automated)"))
+    for name, path in (("Claude", CLAUDE_SETTINGS), ("Codex", CODEX_HOOKS), ("Antigravity", AGY_HOOKS)):
+        on = path.exists() and MARKER_RE.search(path.read_text(errors="ignore"))
+        print(T(f"{name + ' 钩子':<14} {'已装' if on else '没装'}", f"{name + ' hooks':<18} {'installed' if on else 'not installed'}"))
     globs = memory_globs()
     print(T("记忆文件：", "Memory files: ") + T("，", ", ").join(f"{k} {len(memory_files(k, globs))}" for k in KINDS))
     for host, path in digest_paths().items():
@@ -1053,30 +1072,39 @@ def cmd_status(_args):
                 f"Digest ({host}): {path}" + ("" if path.exists() else " (not written yet)")))
     for line in health_lines(state):
         print(line)
-    print(f"汇总：{RECENT_MD}")
+    print(T(f"汇总：{RECENT_MD}", f"Summary: {RECENT_MD}"))
     print(T(f"交接卡：{HANDOFF_MD}", f"Handoff cards: {HANDOFF_MD}"))
 
 
 def main():
-    ap = argparse.ArgumentParser(prog="ai_sync.py", description="Claude Code / Codex / Antigravity 对话同步")
+    ap = argparse.ArgumentParser(prog="ai_sync.py", description=T(
+        "Claude Code / Codex / Antigravity 对话同步：导出记录、交接卡、钩子、摘要文件",
+        "Claude Code / Codex / Antigravity transcript sync: exports, handoff cards, hooks, digest files"))
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("once")
-    sub.add_parser("watch")
-    h = sub.add_parser("hook")
+    sub.add_parser("once", help=T("增量同步一次", "Sync once (incremental)"))
+    sub.add_parser("watch", help=T("常驻，每 3 秒同步一次", "Keep running and sync every 3 seconds"))
+    h = sub.add_parser("hook", help=T("给各家钩子调用（从标准输入读钩子 JSON）", "Called by each app's hooks (reads the hook JSON on stdin)"))
     h.add_argument("host", choices=["claude", "codex", "agy"])
     h.add_argument("event", choices=["prompt", "pre", "stop"])
-    i = sub.add_parser("install")
+    i = sub.add_parser("install", help=T("注册三家的钩子（先备份），做第一次同步", "Register the hooks in all three apps (backed up first) and sync once"))
     i.add_argument("--daemon", action="store_true",
-                   help="另装一个后台常驻任务，每 3 秒同步（macOS：LaunchAgent；Linux：写 systemd 用户单元，启用命令由你运行；"
-                        "Windows：只打印 schtasks 建议）")
+                   help=T("另装一个后台常驻任务，每 3 秒同步（macOS：LaunchAgent；Linux：写 systemd 用户单元，启用命令由你运行；"
+                          "Windows：只打印 schtasks 建议）",
+                          "Also install a background task that syncs every 3 seconds (macOS: LaunchAgent; Linux: writes a "
+                          "systemd user unit and prints the command to enable it; Windows: prints a schtasks suggestion)"))
     i.add_argument("--digest", action="store_true",
-                   help="打开摘要文件：config.json 里还没有 digest 时设成 ~/.claude/rules/cross-ai-recent.md 和 "
-                        "~/.gemini/config/rules/cross-ai-recent.md（只给装了的那家）")
-    i.add_argument("--home", metavar="PATH", help="数据目录（默认 $CROSS_AI_HOME，没设就是 ~/.cross-ai）；写进钩子命令和常驻任务")
-    i.add_argument("--python", metavar="PATH", help="钩子和常驻任务用的 Python（默认就是现在运行这个脚本的）")
-    u = sub.add_parser("uninstall")
-    u.add_argument("--home", metavar="PATH", help="install 时用了 --home 的话，这里给同一个目录（用来找摘要文件的配置）")
-    sub.add_parser("status")
+                   help=T("打开摘要文件：config.json 里还没有 digest 时设成 ~/.claude/rules/cross-ai-recent.md 和 "
+                          "~/.gemini/config/rules/cross-ai-recent.md（只给装了的那家）",
+                          "Turn on digest files: if config.json has no digest yet, set it to ~/.claude/rules/cross-ai-recent.md "
+                          "and ~/.gemini/config/rules/cross-ai-recent.md (only for the apps that are installed)"))
+    i.add_argument("--home", metavar="PATH", help=T("数据目录（默认 $CROSS_AI_HOME，没设就是 ~/.cross-ai）；写进钩子命令和常驻任务",
+                                                    "Data directory (default $CROSS_AI_HOME, else ~/.cross-ai); written into the hook commands and the background task"))
+    i.add_argument("--python", metavar="PATH", help=T("钩子和常驻任务用的 Python（默认就是现在运行这个脚本的）",
+                                                      "Python for the hooks and the background task (default: the one running this script)"))
+    u = sub.add_parser("uninstall", help=T("去掉 install 加的钩子、常驻任务和摘要文件", "Remove the hooks, background task and digest files install added"))
+    u.add_argument("--home", metavar="PATH", help=T("install 时用了 --home 的话，这里给同一个目录（用来找摘要文件的配置）",
+                                                    "If install used --home, give the same directory (to find the digest settings)"))
+    sub.add_parser("status", help=T("看各家导出了多少、钩子装了没", "Show export counts and whether the hooks are installed"))
     args = ap.parse_args()
     if args.cmd == "once":
         print(json.dumps(sync_once(wait=5, backfill=None), ensure_ascii=False))
@@ -1086,7 +1114,7 @@ def main():
             try:
                 sync_once(wait=0)
             except Exception as e:
-                log(f"同步出错：{e!r}")
+                log(T(f"同步出错：{e!r}", f"Sync failed: {e!r}"))
             last_quota = maybe_refresh_quota(last_quota)
             time.sleep(3)
     elif args.cmd == "hook":

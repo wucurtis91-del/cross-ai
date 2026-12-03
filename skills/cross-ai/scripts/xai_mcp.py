@@ -398,7 +398,7 @@ def cmd_status(args):
         return
     for v, d in info["vendors"].items():
         if d["error"]:
-            print(f"⚠ {NAMES[v]}：{d['error']}")
+            print(f"⚠ {NAMES[v]}{T('：', ': ')}{d['error']}")
     rows = info["servers"]
     if not rows:
         print(T("三家都还没有自己配的 MCP 服务器（各家自带的不算）。", "No user-configured MCP servers in any of the three (bundled ones aside)."))
@@ -446,14 +446,14 @@ def cmd_sync(args):
     info = collect()
     for v, d in info["vendors"].items():
         if d["error"]:
-            print(f"⚠ {NAMES[v]}：{d['error']}")
+            print(f"⚠ {NAMES[v]}{T('：', ': ')}{d['error']}")
     for n in sorted(only - set(info["servers"])):
         why = T("（各家自带或在 mcp_ignore 里，不管）", " (bundled or in mcp_ignore)") if n in info["ignored"] else ""
         print(T(f"⚠ 三家里都没有叫 {n} 的服务器{why}", f"⚠ no server named {n} in any of the three{why}"))
     usable = []
     for v in targets:
         if not xc.find_bin(v):
-            print(T(f"{NAMES[v]}：没装命令行，跳过（{xc.INSTALL_HINTS.get(v, '')}）", f"{NAMES[v]}: CLI not installed, skipped"))
+            print(T(f"{NAMES[v]}：没装命令行，跳过（{xc.install_hint(v)}）", f"{NAMES[v]}: CLI not installed, skipped ({xc.install_hint(v)})"))
         elif info["vendors"][v]["error"]:  # 读不到它现有的配置，就不知道缺什么，别往里加（add 可能覆盖同名的）
             print(T(f"{NAMES[v]}：读不到现有配置，不往里加", f"{NAMES[v]}: current config unreadable, nothing added"))
         else:
@@ -499,7 +499,7 @@ def cmd_sync(args):
 
 
 def register(sub):
-    p = sub.add_parser("mcp", help=T("看三家的 MCP 服务器，缺的用官方命令补上", "compare MCP servers across the three and fill gaps"))
+    p = sub.add_parser("mcp", help=T("看三家的 MCP 服务器，缺的用官方命令补上", "Compare MCP servers across the three and fill gaps"))
     ms = p.add_subparsers(dest="mcp_cmd", required=True)
     s = ms.add_parser("status", help=T("服务器 × 三家的对照表", "server × tool matrix"))
     s.add_argument("--json", action="store_true", help=T("输出 JSON（不含环境变量和 header 的值）", "print JSON (no env / header values)"))

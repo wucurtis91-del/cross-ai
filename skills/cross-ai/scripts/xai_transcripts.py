@@ -16,8 +16,9 @@ session = {kind, id, path, mtime, title, cwd, branch, start, end, automated, res
     通过 cross-ai 调过来的，不是用户亲自聊的；resume：接着聊的命令（Antigravity 为 None）。
 turn = {role: "user" | "assistant", ts, text, tools: [tool]}
     按记录里的先后顺序；相邻的回合可能同一角色，助手回合可能只有工具没有文字。text 已隐去密钥。
-tool = {name, summary, paths: [..], command: str | None, todos: [{text, status}] | None, shown: bool}
-    summary：一行说明（如「Bash：List files」）；paths：这次调用写入 / 修改的文件（只读的不算）；
+tool = {name, summary, summary_en, paths: [..], command: str | None, todos: [{text, status}] | None, shown: bool}
+    summary：一行说明（如「Bash：List files」，导出的 Markdown 用它）；summary_en：同一句的英文写法（「Bash: List files」，
+    英文模式下 transfer 用）；paths：这次调用写入 / 修改的文件（只读的不算）；
     command：执行的命令行；todos：这次调用给出的完整待办清单，status 统一为 pending / in_progress / completed；
     shown：v0.1 的 Markdown 导出里有没有这一行（没有的只用来提取路径和待办，导出时不显示）。
 
@@ -57,7 +58,8 @@ COMMAND_MAX = 4000
 def kind_of(name):
     k = _KIND_ALIASES.get(str(name).strip().lower())
     if not k:
-        raise ValueError(f"不认识的类型：{name}（可选 Claude / Codex / Antigravity）")
+        raise ValueError(xc.T(f"不认识的类型：{name}（可选 Claude / Codex / Antigravity）",
+                              f"unknown kind: {name} (use Claude, Codex or Antigravity)"))
     return k
 
 
@@ -80,7 +82,14 @@ def _one_line(s, limit):
 
 
 def _tool(name, summary, paths=(), command=None, todos=None, shown=True):
-    return {"name": str(name), "summary": xc.redact(summary), "paths": [str(p) for p in paths if p],
+    """summary 可以是 (中文, English) 两种写法；只给一句时，英文写法把开头的「名字：」换成「名字: 」。"""
+    if isinstance(summary, tuple):
+        summary, summary_en = summary
+    else:
+        head = f"{name}："
+        summary_en = f"{name}: {summary[len(head):]}" if summary.startswith(head) else summary
+    return {"name": str(name), "summary": xc.redact(summary), "summary_en": xc.redact(summary_en),
+            "paths": [str(p) for p in paths if p],
             "command": xc.redact(command)[:COMMAND_MAX] if command else None, "todos": todos, "shown": shown}
 
 
@@ -115,13 +124,16 @@ def todos_from(items):
 
 
 def _todo_summary(name, todos):
+    """(中文, English) 两种写法。"""
     left = [t["text"] for t in todos if t["status"] != "completed"]
-    head = f"{name}：{len(todos)} 项" + (f"，未完成：{'；'.join(left)}" if left else "，全部完成")
-    return _one_line(head, SUMMARY_MAX)
+    zh = f"{name}：{len(todos)} 项" + (f"，未完成：{'；'.join(left)}" if left else "，全部完成")
+    en = f"{name}: {len(todos)} items" + (f", open: {'; '.join(left)}" if left else ", all done")
+    return _one_line(zh, SUMMARY_MAX), _one_line(en, SUMMARY_MAX)
 
 
 def _paths_summary(name, paths):
-    return _one_line(f"{name}：{'、'.join(paths)}", SUMMARY_MAX)
+    """(中文, English) 两种写法。"""
+    return _one_line(f"{name}：{'、'.join(paths)}", SUMMARY_MAX), _one_line(f"{name}: {', '.join(paths)}", SUMMARY_MAX)
 
 
 def patch_paths(patch):
@@ -411,7 +423,8 @@ def read_rollout(path) -> str:
         pass
     zb = next((c for c in (shutil.which("zstd"), "/opt/homebrew/bin/zstd", "/usr/local/bin/zstd") if c and Path(c).exists()), None)
     if not zb:
-        raise RuntimeError("读 Codex 压缩过的旧记录（.jsonl.zst）需要 zstd：brew install zstd")
+        raise RuntimeError(xc.T("读 Codex 压缩过的旧记录（.jsonl.zst）需要 zstd：brew install zstd",
+                                "reading compressed Codex logs (.jsonl.zst) needs zstd: brew install zstd"))
     r = subprocess.run([zb, "-dc", str(path)], capture_output=True, timeout=60)
     if r.returncode:
         raise RuntimeError(r.stderr.decode(errors="ignore")[:200])
@@ -810,7 +823,7 @@ def parse_session(kind, src, meta=None):
     else:
         listing = find_session(kind, src)
         if not listing:
-            raise FileNotFoundError(f"找不到 {kind} 会话：{src}")
+            raise FileNotFoundError(xc.T(f"找不到 {kind} 会话：{src}", f"no {kind} session: {src}"))
     meta = dict(listing.get("meta") or {}, **(meta or {}))
     meta.setdefault("id", listing.get("id"))
     path = Path(listing["path"])

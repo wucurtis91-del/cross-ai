@@ -74,7 +74,7 @@ _GROUP_LABELS = {"Gemini Models": ("Gemini 模型", "Gemini models"),
 def vendor_of(name):
     v = _ALIASES.get(str(name or "").strip().lower())
     if not v:
-        raise ValueError(f"不认识的一家：{name}（可选 claude / codex / agy）")
+        raise ValueError(T(f"不认识的一家：{name}（可选 claude / codex / agy）", f"unknown app: {name} (use claude, codex or agy)"))
     return v
 
 

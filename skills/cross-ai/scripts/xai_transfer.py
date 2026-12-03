@@ -98,7 +98,7 @@ def resolve_source(ref, frm, to, cwd):
             die(T(f"{ref} 在 {'、'.join(APPS[v] for v, _ in hits)} 里都对得上，加 --from 说明是哪一家的。",
                   f"{ref} matches sessions in {', '.join(APPS[v] for v, _ in hits)}; add --from."))
         if not hits:
-            where = APPS[frm] if frm else "、".join(APPS[v] for v in others)
+            where = APPS[frm] if frm else T("、", ", ").join(APPS[v] for v in others)
             die(T(f"在 {where} 里找不到会话 {ref}（要会话 ID、唯一的开头几位，或记录文件路径）。",
                   f"No session {ref} found in {where} (give a session ID, a unique prefix, or a transcript path)."))
         return hits[0]
@@ -183,12 +183,17 @@ def _size(item):
 def items_of(session):
     """session 的回合 -> [{role, ts, text, tools: [一行摘要]}]，去掉系统以用户身份塞进来的和没内容的。"""
     label = T(*xcards.TOOL_LABEL)
+    en = xc.lang() == "en"
+    key = "summary_en" if en else "summary"
     out = []
     for t in session["turns"]:
         text = (t.get("text") or "").strip()
         if t["role"] == "user" and not xt.is_real_user(text):
             continue
-        tools = [_cut(f"{label} {tl['summary']}", TOOL_MAX) for tl in t.get("tools") or [] if tl.get("summary")]
+        tools = [_cut(f"{label} {tl.get(key) or tl['summary']}", TOOL_MAX) for tl in t.get("tools") or [] if tl.get("summary")]
+        if en:  # 解析时写进正文的标记（[已隐去]、[粘贴内容] 等）是固定的中文，英文模式下换成英文的
+            text = xc.en_marks(text)
+            tools = [xc.en_marks(x) for x in tools]
         if text or tools:
             out.append({"role": t["role"], "ts": t.get("ts") or "", "text": text, "tools": tools})
     return out
@@ -450,7 +455,7 @@ class AppServer:
             if msg is None:
                 raise RuntimeError(T("codex app-server 意外退出：", "codex app-server exited: ") + xc.tail("".join(self.stderr), 500))
             if "method" in msg and "id" in msg:  # 服务器反过来请求我们（比如要审批）：一律不支持
-                self.send({"id": msg["id"], "error": {"code": -32601, "message": "cross-ai 不处理这个请求"}})
+                self.send({"id": msg["id"], "error": {"code": -32601, "message": "cross-ai does not handle this request"}})
                 continue
             if msg.get("id") == rid:
                 if "error" in msg:

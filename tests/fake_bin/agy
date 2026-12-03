@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import json, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _common import record, REVIEW
+from _common import log_prompt, record, REVIEW
 record("agy")
 a = sys.argv[1:]
 if a == ["--version"]:
@@ -20,6 +20,7 @@ if a[:1] == ["usage"]:
     print("Gemini Models\tFive Hour Limit\t80%\t2026-12-03T10:00:00Z\nClaude and GPT models\tWeekly Limit\t95%\t0001-01-01T00:00:00Z")
     sys.exit(0)
 prompt = next((x[len("--print="):] for x in a if x.startswith("--print=")), None)
+log_prompt("agy", prompt)
 allow = []
 if "--settings" in a:  # 和真的 agy 一样严：JSON 对象，不认识的键（包括单数的 permission）直接报错退出
     try:
@@ -40,9 +41,9 @@ if prompt is not None:
         resp = "I made an implementation plan. Click Proceed to continue."
     elif "EMPTY-PLEASE" in prompt:
         resp = ""
-    elif "完整任务说明太长" in prompt:
+    elif "完整任务说明太长" in prompt or "is too long for the command line" in prompt:
         import re as _re
-        path = _re.search(r"存在 (\S+?task\.md)", prompt).group(1)
+        path = _re.search(r"(?:存在|saved in) (\S+?task\.md)", prompt).group(1)
         resp = f"FAKE-AGY read-file chars={len(open(path, encoding='utf-8').read())}"
     elif "转来的对话" in prompt or "Transferred from" in prompt:  # cross-ai transfer 开新对话：读完只回 OK
         resp = "OK"

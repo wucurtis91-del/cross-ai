@@ -70,6 +70,14 @@ class CommonTest(unittest.TestCase):
         self.assertEqual(xc.redact(None), "")
         self.assertEqual(xc.redact("-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----"), "[已隐去]")
 
+    def test_en_marks(self):
+        """英文模式下把解析时写进正文的中文标记换成英文；别的字不动。"""
+        self.assertEqual(xc.en_marks("key [已隐去] [粘贴内容]\nsee [附件：a.png、b.pdf]\n[自动化定时触发：daily]"),
+                         "key [REDACTED] [pasted]\nsee [attachments: a.png, b.pdf]\n[scheduled run: daily]")
+        self.assertEqual(xc.en_marks("plain 中文 text"), "plain 中文 text")
+        self.assertEqual(xc.en_marks(""), "")
+        self.assertIsNone(xc.en_marks(None))
+
     def _check_lock(self):
         lock = self.dir / "locks" / "lock"
         with xc.locked(lock, wait=0) as ok1:

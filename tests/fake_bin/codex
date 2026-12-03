@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import hashlib, json, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _common import record, REVIEW
+from _common import log_prompt, record, REVIEW
 record("codex")
 a = sys.argv[1:]
 if a == ["--version"]:
@@ -41,6 +41,7 @@ if a[:1] == ["app-server"]:
     sys.exit(0)
 if a[:1] == ["exec"]:
     prompt = sys.stdin.read()
+    log_prompt("codex", prompt)
     if os.environ.get("FAKE_SLEEP"):  # 测试取消后台任务：先睡一会儿再回答
         import time; time.sleep(float(os.environ["FAKE_SLEEP"]))
     out = a[a.index("-o") + 1]

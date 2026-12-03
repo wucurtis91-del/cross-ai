@@ -513,7 +513,7 @@ def cmd_init(args):
 
 def register(sub):
     p = sub.add_parser("rules", help=T("一份母本规则同步到三家的全局说明（CLAUDE.md / AGENTS.md）",
-                                       "sync one master rules file into each tool's global instructions"))
+                                       "Sync one master rules file into each tool's global instructions"))
     rs = p.add_subparsers(dest="rules_cmd", required=True)
     s = rs.add_parser("status", help=T("每家的说明文件和母本是否一致", "is each target in sync with the master"))
     s.add_argument("--json", action="store_true", help=T("输出 JSON", "print JSON"))

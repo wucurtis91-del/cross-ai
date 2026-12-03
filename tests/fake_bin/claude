@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import json, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _common import record, REVIEW
+from _common import log_prompt, record, REVIEW
 record("claude")
 a = sys.argv[1:]
 if a == ["--version"]:
@@ -10,6 +10,7 @@ if a[:2] == ["auth", "status"]:
     print(json.dumps({"loggedIn": True, "authMethod": "claude.ai"})); sys.exit(0)
 if "-p" in a:
     prompt = sys.stdin.read()
+    log_prompt("claude", prompt)
     # 和真的一样：--allowedTools 是可变长选项，一直收到下一个以 - 开头的参数；可以重复写
     allowed, i = [], 0
     while i < len(a):

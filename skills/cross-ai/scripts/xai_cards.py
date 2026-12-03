@@ -312,9 +312,22 @@ def _render(card, lang, lv):
     return "\n".join(out)
 
 
+def _en_marks(v):
+    """英文的卡片里，把解析时写进正文的中文标记（[已隐去]、[粘贴内容] 等）换成英文的（xc.en_marks）。"""
+    if isinstance(v, str):
+        return xc.en_marks(v)
+    if isinstance(v, list):
+        return [_en_marks(x) for x in v]
+    if isinstance(v, dict):
+        return {k: _en_marks(x) for k, x in v.items()}
+    return v
+
+
 def render_card(card, lang=None, limit=CARD_LIMIT):
     """交接卡 -> Markdown（一个 ## 小节）。超过 limit 个字符时依次少放内容，最后硬截断。"""
     lang = "en" if str(lang or xc.lang()).lower().startswith("en") else "zh"
+    if lang == "en":
+        card = _en_marks(card)
     text = ""
     for lv in _LEVELS:
         text = _render(card, lang, lv)
