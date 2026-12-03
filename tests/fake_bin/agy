@@ -17,7 +17,7 @@ if a[:1] == ["usage"]:
         # 字段同真实的 agy usage --output-format json；重置时间在很远的将来，测试不会过期
         print(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "agy_usage.json"), encoding="utf-8").read())
         sys.exit(0)
-    print("Gemini Models\tFive Hour Limit\t80%\t2026-12-03T10:00:00Z\nClaude and GPT models\tWeekly Limit\t95%\t0001-01-01T00:00:00Z")
+    print("Gemini Models\tFive Hour Limit\t80%\t2099-01-01T00:00:00Z\nClaude and GPT models\tWeekly Limit\t95%\t0001-01-01T00:00:00Z")
     sys.exit(0)
 prompt = next((x[len("--print="):] for x in a if x.startswith("--print=")), None)
 log_prompt("agy", prompt)
