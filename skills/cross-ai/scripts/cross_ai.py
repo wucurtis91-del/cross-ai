@@ -43,7 +43,6 @@ DATA = xc.DATA
 LOG = DATA / "calls.jsonl"
 JOBS = DATA / "jobs"
 REVIEW_SCHEMA = HERE / "review_schema.json"
-CODEXBAR_CLI = Path("/Applications/CodexBar.app/Contents/Helpers/CodexBarCLI")
 # 这些模块在的话就加载，各自用 register(sub) 加子命令；和这里同名的子命令以模块的为准
 EXTENSIONS = ("xai_transfer", "xai_quota", "xai_rules", "xai_mcp")
 INLINE_LIMIT = 120_000  # --file / --context 贴原文的总字数上限
@@ -872,62 +871,7 @@ def cmd_cancel(args):
     print(f"已取消 {spec['id']}。")
 
 
-# ---------------------------------------------------------------- quota / check
-
-def local_time(iso):
-    try:
-        t = datetime.fromisoformat(iso.replace("Z", "+00:00"))
-    except ValueError:
-        return iso
-    if t.year < 2000:
-        return None
-    return t.astimezone().strftime("%m-%d %H:%M")
-
-
-def quota_agy():
-    exe = find_bin("agy")
-    if not exe:
-        return "没装 Antigravity CLI（agy）。"
-    p = run([exe, "usage"], "", child_env(), str(HOME), 60)
-    if p is None or p.returncode != 0:
-        return "读不到：" + (tail(p.stderr or p.stdout, 300) if p else "超时")
-    rows = []
-    for line in p.stdout.splitlines():
-        cols = line.split("\t")
-        if len(cols) != 4:
-            continue
-        group, label, pct, reset = cols
-        group = {"Gemini Models": "Gemini 模型", "Claude and GPT models": "Claude/GPT 模型"}.get(group, group)
-        win = "5 小时" if "Five Hour" in label else ("每周" if "Weekly" in label else label)
-        when = local_time(reset)
-        rows.append(f"{group} · {win}：剩 {pct}" + (f"，{when} 重置" if when else "（还没用过）"))
-    return "\n".join(rows) or p.stdout.strip()
-
-
-def quota_codexbar(provider, timeout=60):
-    if not CODEXBAR_CLI.exists():
-        return None
-    cmd = [str(CODEXBAR_CLI), "usage", "--provider", provider, "--no-color"]
-    if provider in ("codex", "claude"):
-        cmd += ["--source", "cli"]
-    p = run(cmd, "", child_env(), str(HOME), timeout)
-    if p is None:
-        return "CodexBar 超时没返回。"
-    text = (p.stdout or "").strip() or tail(p.stderr, 300)
-    return "\n".join(l for l in text.splitlines() if not l.startswith(("Account:", "== ")))
-
-
-def cmd_quota(args):
-    print("== Codex")
-    print(quota_codexbar("codex") or "没装 CodexBar（macOS：brew install --cask codexbar）；或在 Codex 里输入 /status。")
-    print("\n== Antigravity（agy usage）")
-    print(quota_agy())
-    print("\n== Claude")
-    if args.claude:
-        print(quota_codexbar("claude", 60) or "没装 CodexBar。")
-    else:
-        print("在 Claude Code 里输入 /usage，或看菜单栏的 CodexBar。加 --claude 让 CodexBar 命令行读。")
-
+# ---------------------------------------------------------------- check（quota / statusline 在 xai_quota.py）
 
 def cmd_check(args):
     env = child_env()
@@ -955,7 +899,12 @@ def cmd_check(args):
             login = "已登录" if p and p.returncode == 0 and "\t" in p.stdout else "未登录 → 运行一次 agy 按提示登录"
         print(f"{NAMES[name]:<12} {ver:<28} {login}")
     print(f"{'git':<12} {'有' if find_bin('git') else '没有（review 要用）'}")
-    print(f"{'CodexBar':<12} {'已装' if CODEXBAR_CLI.exists() else '没装（quota 看 Codex 额度要用，可选）'}")
+    try:
+        import xai_quota
+        cb = '已装' if xai_quota.codexbar_cli().exists() else '没装（可选：quota --claude 用它读 Claude 额度）'
+        print(f"{'CodexBar':<12} {cb}")
+    except ImportError:
+        pass
     print(f"{'记录目录':<12} {DATA}")
 
 
@@ -1063,9 +1012,6 @@ def main():
     s.add_argument("id")
     s.set_defaults(func=cmd_cancel)
 
-    q = sub.add_parser("quota", help="看 Codex / Antigravity（以及可选 Claude）的剩余额度")
-    q.add_argument("--claude", action="store_true", help="也让 CodexBar 命令行读 Claude 额度")
-    q.set_defaults(func=cmd_quota)
     sub.add_parser("check", help="看三家命令行装了没、登录了没").set_defaults(func=cmd_check)
     load_extensions(sub)
     args = ap.parse_args()

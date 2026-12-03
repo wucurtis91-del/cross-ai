@@ -7,6 +7,16 @@ a = sys.argv[1:]
 if a == ["--version"]:
     print("0.0.0-fake"); sys.exit(0)
 if a[:1] == ["usage"]:
+    # FAKE_AGY_USAGE：fail = 读不到（没登录）；old = 旧版，不认 --output-format json
+    mode = os.environ.get("FAKE_AGY_USAGE", "")
+    if mode == "fail":
+        print("Error: not logged in. Run agy to sign in.", file=sys.stderr); sys.exit(1)
+    if "--output-format" in a or "--json" in a:
+        if mode == "old":
+            print("unknown flag: --output-format", file=sys.stderr); sys.exit(2)
+        # 字段同真实的 agy usage --output-format json；重置时间在很远的将来，测试不会过期
+        print(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "agy_usage.json"), encoding="utf-8").read())
+        sys.exit(0)
     print("Gemini Models\tFive Hour Limit\t80%\t2026-12-03T10:00:00Z\nClaude and GPT models\tWeekly Limit\t95%\t0001-01-01T00:00:00Z")
     sys.exit(0)
 prompt = next((x[len("--print="):] for x in a if x.startswith("--print=")), None)

@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+# 假的 CodexBar 命令行：记下参数，usage --format json 给出一份合成的额度
+import json, os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _common import record
+record("CodexBarCLI")
+a = sys.argv[1:]
+if a[:1] == ["usage"] and "json" in a:
+    provider = a[a.index("--provider") + 1] if "--provider" in a else "codex"
+    print(json.dumps([{"provider": provider, "version": "fake", "source": "cli", "usage": {
+        "primary": {"usedPercent": 30, "windowMinutes": 300, "resetsAt": "2099-01-01T05:00:00Z", "resetDescription": "fake"},
+        "secondary": {"usedPercent": 70, "windowMinutes": 10080, "resetsAt": "2099-01-05T00:00:00Z"},
+        "tertiary": {"usedPercent": 10, "windowMinutes": 10080, "resetsAt": "2099-01-05T00:00:00Z"},
+        "updatedAt": "2098-12-31T23:00:00Z"}}]))
+    sys.exit(0)
+print("unknown", a, file=sys.stderr); sys.exit(2)
