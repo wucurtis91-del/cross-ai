@@ -11,7 +11,7 @@
 
 - `ask`：把问题交给另一家，或几家同时问同一个问题。默认只读；`--keep` / `--resume` 可以接着追问。
 - `review`：让一家或几家审查 git 里的改动。每家一节，按严重程度排，带文件和行号；几家时再给一份「对照」：几家都提到的、只有一家提到的。
-- `transfer`：把一段 Claude Code 对话整段导入 Codex，在 Codex 里接着聊（用 Codex 官方的导入接口）。
+- `transfer`：把一段对话整段转到另一家接着聊。Claude Code → Codex 用 Codex 官方的导入接口；Codex / Antigravity → Claude Code 直接写成 Claude Code 会话（`claude --resume`）；Antigravity → Codex 合成后再走官方导入；转到 Antigravity 要调一次模型开新对话，得加 `--confirm-cost` 确认。
 - `--background` + `jobs / status / result / cancel`：大任务放后台，不卡住当前对话。
 - `quota`：一条命令看 Codex、Antigravity（可选 Claude）的剩余额度。
 - `check`：三家装了没、登录了没。
@@ -57,6 +57,7 @@ cross-ai review --to codex,agy --background
 cross-ai status <编号> --wait 300 && cross-ai result <编号>
 cross-ai review --to agy --base main --focus "权限和并发" --adversarial
 cross-ai transfer --to codex
+cross-ai transfer --from codex --to claude
 cross-ai quota
 ```
 
@@ -99,7 +100,7 @@ python3 -m unittest discover -s tests -v
 
 - `cross-ai ask --to codex,agy "…"` asks one or several agents in parallel (read-only by default; `--keep` / `--resume` for follow-ups).
 - `cross-ai review --to codex,agy` runs the same patch past several reviewers, renders findings by severity with file:line, and compares them. An incomplete review is reported as incomplete, never as "no findings".
-- `cross-ai transfer --to codex` imports the current Claude Code session into Codex through Codex's official `app-server` import.
+- `cross-ai transfer --to codex|claude|agy` moves a whole conversation to another agent. Claude Code → Codex uses Codex's official `app-server` import; Codex or Antigravity → Claude Code writes a new Claude Code session you open with `claude --resume`; Antigravity → Codex synthesizes that session and imports it the official way; moving to Antigravity seeds a new conversation with one `agy --print` call, so it needs `--confirm-cost`.
 - `--background` with `jobs`, `status`, `result` and `cancel` runs long jobs out of the way. `quota` and `check` show remaining quota and login state.
 - Optional `sync/ai_sync.py` exports all three agents' local transcripts to Markdown. Through each vendor's hooks, it adds a short "what you just discussed in the other two" note when you switch tools.
 

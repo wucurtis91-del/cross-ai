@@ -43,7 +43,8 @@ cross-ai ask --to codex --resume <会话ID> "追问"   # 接着问，只发新�
 cross-ai review --to codex,agy                     # 审查没提交的改动；没有就审当前分支
 cross-ai review --to codex --base main --focus 并发 # 审 main...HEAD，重点看并发
 cross-ai review --to agy --commit HEAD --adversarial # 挑刺模式审一个提交
-cross-ai transfer --to codex                       # 把当前这段 Claude Code 对话导入 Codex
+cross-ai transfer --to codex                       # 把当前这段对话转到 Codex 接着聊（也能 --to claude / agy）
+cross-ai transfer --to agy --dry-run              # 先看会做什么、花多少，什么都不写
 cross-ai quota                                     # Codex、Antigravity 剩余额度
 cross-ai check                                     # 三家装了没、登录了没
 ```
@@ -71,10 +72,21 @@ Claude Code 里也可以直接用 Bash 的后台运行；Codex 和 Antigravity �
 - 某家「没有完成」（超时、空答案、只交回一份计划）≠「没发现问题」，要照实告诉用户。
 - 拿到结果后：**先问用户要改哪几条，再动手**。逐条回代码核对；几家一致也不等于一定对。
 
-## 转到 Codex 接着聊（transfer）
+## 把对话转到另一家接着聊（transfer）
 
-`cross-ai transfer --to codex` 调 Codex 官方的「导入 Claude Code 对话」接口，把当前这段 Claude Code 对话（或 `--session` 指定的）整段变成一个 Codex 对话。Codex 桌面版的列表里会出现它，命令行用 `codex resume <ID>`。导入的是到当时为止的记录，之后再聊的不会跟过去。
-只有 Claude Code → Codex 有官方接口。交给 Antigravity 或 Claude，用下面的交接说明加 `ask`。
+`cross-ai transfer --to codex|claude|agy` 把一段对话整段转到另一家接着聊。默认转当前这段（你在哪家里调，就转哪家的）；`--from claude|codex|agy` 指定从哪家转，`--session <ID 或记录路径>` 指定哪一段，`--cwd DIR` 指定在哪个目录接着聊（默认原会话的目录），`--dry-run` 只说会做什么、什么都不写。
+
+| 方向 | 怎么转 | 之后怎么接着聊 |
+|---|---|---|
+| Claude Code → Codex | Codex 官方「导入 Claude Code 对话」接口，原样导入 | Codex 桌面版列表里点开，或 `codex resume <ID>` |
+| Antigravity → Codex | 先合成一份 Claude Code 格式的记录，再走同一个官方导入（临时文件导完就删） | 同上 |
+| Codex / Antigravity → Claude Code | 在 `~/.claude/projects/<目录>/` 里新写一份 Claude Code 会话 | `cd <目录> && claude --resume <ID>` |
+| Claude Code / Codex → Antigravity | Antigravity 没有导入接口：用一次 `agy --print` 开新对话，让它读整理好的记录和交接摘要，只回 OK | `agy --conversation <ID>` |
+
+- 转过去的是到当时为止的记录，之后再聊的不会跟过去。
+- 合成的对话第一句前有一行 `[cross-ai] 从 X 转来的对话（日期，原会话 …）`，最后附一份交接摘要（目标、进度、改过的文件、最近的命令、没做完的事）。工具调用压成一行 `[工具] …` 摘要（每条不超过 200 字），不伪造工具调用；整段超过约 400 KB 时先删最早的工具摘要，再删最早的几轮，开头那行会写删了多少。
+- **转到 Antigravity 要花额度**（约 3 万 token 加记录长度）。不加 `--confirm-cost` 只打印估算并以退出码 2 结束：先把估算告诉用户，用户同意了再加 `--confirm-cost` 重跑。配置项 `agy_seed_model` 可以指定这一次用的模型。其他方向不调模型、不花额度。
+- 只想让另一家做一件具体的事、不需要整段对话时，用下面的交接说明加 `ask`，更省。
 
 ## 交接（handoff）：怎么少丢信息
 

@@ -19,6 +19,8 @@ if prompt is not None:
         import re as _re
         path = _re.search(r"存在 (\S+?task\.md)", prompt).group(1)
         resp = f"FAKE-AGY read-file chars={len(open(path, encoding='utf-8').read())}"
+    elif "转来的对话" in prompt or "Transferred from" in prompt:  # cross-ai transfer 开新对话：读完只回 OK
+        resp = "OK"
     elif "<output_contract>" in prompt:
         resp = json.dumps(dict(REVIEW, findings=REVIEW["findings"] + [dict(REVIEW["findings"][0], file="other.py", title="leak")]))
     else:
