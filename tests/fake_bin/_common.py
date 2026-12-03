@@ -3,13 +3,20 @@ import json, os, sys
 
 
 def record(name):
+    """记下这次调用（参数、调用深度、工作目录）。前面的 -c K=V 跳过再认子命令（cross-ai 只读调用 Codex 前会先跑
+    codex -c … mcp list --json）。"""
+    rest = sys.argv[1:]
+    while rest[:1] == ["-c"] and len(rest) >= 2:
+        rest = rest[2:]
+    is_mcp = rest[:1] == ["mcp"]
     log = os.environ.get("FAKE_LOG")
     if log:
         with open(log, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"bin": name, "argv": sys.argv[1:], "depth": os.environ.get("CROSS_AI_DEPTH")}) + "\n")
-    if sys.argv[1:2] == ["mcp"]:  # 三家的 mcp 子命令共用 _mcp.py 里的假实现（处理完就退出），不用改三个脚本
+            f.write(json.dumps({"bin": name, "argv": sys.argv[1:], "depth": os.environ.get("CROSS_AI_DEPTH"),
+                                "cwd": os.getcwd()}) + "\n")
+    if is_mcp:  # 三家的 mcp 子命令共用 _mcp.py 里的假实现（处理完就退出），不用改三个脚本
         import _mcp
-        _mcp.handle(name, sys.argv[1:])
+        _mcp.handle(name, rest)
 
 
 def log_prompt(name, prompt):

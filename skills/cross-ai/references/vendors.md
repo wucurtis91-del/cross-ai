@@ -8,7 +8,7 @@
 
 | 用途 | 参数 |
 |---|---|
-| 只读 / 可写 | `-s read-only` / `-s workspace-write` |
+| 只读 / 可写 | `-s read-only` / `-s workspace-write`（`-s` 只管模型跑的 shell 命令；只读时 cross-ai 另加 `-c features.X=false` 关掉 apps、browser_use、computer_use、plugins 等，再对 `codex -c … mcp list --json` 列出的每个服务器加 `-c mcp_servers.<名字>.enabled=false`。名字必须是 Codex 真的加载了的：给不存在的名字写会报 `invalid transport`，整个调用失败；插件自带的服务器只能用 `features.plugins=false` 关。`--disable X` 遇到不认识的功能名会报错，`-c features.X=false` 只是忽略） |
 | 不留会话 | `--ephemeral`（`--keep` 时去掉） |
 | 只拿最后的回答 | `-o 文件`（标准输出里有大段过程，别解析它） |
 | 问题从标准输入 | 最后一个参数写 `-` |
@@ -42,7 +42,7 @@
 | 用途 | 参数 |
 |---|---|
 | JSON 输出 | `--output-format json`（回答在 `result`，会话在 `session_id`，用量在 `usage`、`modelUsage`） |
-| 只读 | `--tools Read,Grep,Glob` |
+| 只读 | `--tools Read,Grep,Glob --setting-sources user`（不读项目和本地设置：`-p` 不弹信任提示，仓库里的钩子会照跑）；加了 `--allow-cmd` 时改用 `--restricted`（不读任何设置文件，`env` / `apiKeyHelper` 由 cross-ai 转交） |
 | 可写 | `--permission-mode acceptEdits` |
 | 不留会话 | `--no-session-persistence`（`--keep` 时去掉） |
 | 接着问 | `--resume <会话ID>` |
