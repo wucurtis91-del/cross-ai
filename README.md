@@ -51,8 +51,9 @@ cd cross-ai
 
 `install.sh` 做的事：
 
-- 把 `skills/cross-ai` 链接到 `~/.claude/skills/cross-ai`、`~/.codex/skills/cross-ai`、`~/.gemini/config/skills/cross-ai`（没装的那家跳过；已经有同名的真实文件夹也跳过，不覆盖）。
+- 把 `skills/cross-ai` 链接到 `~/.claude/skills/cross-ai`、`$CODEX_HOME/skills/cross-ai`（默认 `~/.codex`）、`~/.gemini/config/skills/cross-ai`（没装的那家跳过）。
 - 把 `cross-ai` 命令链接到 `~/.local/bin/cross-ai`（不在 PATH 里会提示）。
+- 这几个位置已经有东西、又不是 cross-ai 建的（你自己的文件、文件夹，或指向别处的链接）就跳过，原样不动；cross-ai 以前建的链接会更新。
 - `--lang en`：把 skill 文件夹复制一份到 `~/.cross-ai/skill-en/cross-ai`（设了 `CROSS_AI_HOME` 就在那下面），把 `SKILL.en.md` 改名成 `SKILL.md`，三家链接的是这份副本；并在 `config.json` 里写 `"lang": "en"`。`--lang zh` 换回中文（删掉副本，写 `"lang": "zh"`）。不写 `--lang` 时沿用环境变量 `CROSS_AI_LANG` 或 `config.json` 里已有的语言。更新 cross-ai 之后，用英文的话再跑一次 `./install.sh`，副本才会跟着更新。
 - `--sync` 之后的其余选项原样交给 `ai_sync.py install`（`--daemon`、`--digest`、`--home PATH`、`--python PATH`，见「对话同步」）。选项顺序随意；不带 `--sync` 时写这些选项会报错。
 - 最后跑一次 `cross-ai check`。
@@ -102,7 +103,7 @@ cross-ai ask --to agy --allow-cmd "git log" --allow-cmd pytest "这个测试为�
 
 只读时 Claude 不读项目和本地设置（`--setting-sources user`）：`-p` 不弹信任提示，不受信任的仓库里 `.claude/settings.json` 的钩子会照跑、`permissions.allow` 会放宽命令。加了 `--allow-cmd` 时用 `--restricted`（新版 Claude Code 才有），连你自己的设置文件也不读，只认 cross-ai 给的放行规则；登录要用的 `env` 和 `apiKeyHelper` 由 cross-ai 转交。Codex 的 `-s read-only` 只管模型跑的 shell 命令，所以 cross-ai 另外关掉能对外做事的工具：先跑一次 `codex mcp list --json`（不花额度）看这次会启动哪些服务器，逐个 `-c mcp_servers.<名字>.enabled=false`。
 
-`--allow-cmd`：只匹配命令的开头，按词比、不分大小写（`git log` 也放行 `git log --oneline`；macOS 上 `RM` 就是 `rm`）。Antigravity 得到一次性的 `--settings '{"permissions":{"allow":["command(git log)"]}}'`，Claude 得到 `--allowedTools "Bash(git log:*)"`（只读时再加 `--tools Read,Grep,Glob,Bash --permission-mode dontAsk`：没放行的直接拒绝）；Codex 的只读沙箱本来就能跑只读命令，这个选项对它不起作用。只读模式下拒绝能改文件或跑任意代码的开头：`rm`、`mv`、`cp`、`sed`、`awk`、`find`、`tee`、`xargs`、`env`、各种 shell 和解释器（`python`、`node` 等）、替别的命令跑的包装命令（`command`、`nice`、`timeout`、`xcrun`、`npx`、`uv run` 等）、以 `VAR=值` 开头的、会改东西的 git 子命令（`push`、`commit`、`reset`、`checkout`、`clean`、`branch`、`config` 等）、`git` 后面直接跟选项的，以及含 `>` `;` `&` `|` 反引号 `$(` 的。任何模式下都拒绝含括号、`*`、换行的（会把放行规则弄坏）。这只挡明显的写法，不是沙箱；真正的保护是各家自己的只读模式。
+`--allow-cmd`：只匹配命令的开头，按词比、不分大小写（`git log` 也放行 `git log --oneline`；macOS 上 `RM` 就是 `rm`）。Antigravity 得到一次性的 `--settings '{"permissions":{"allow":["command(git log)"]}}'`，Claude 得到 `--allowedTools "Bash(git log:*)"`（只读时再加 `--tools Read,Grep,Glob,Bash --permission-mode dontAsk`：没放行的直接拒绝）；Codex 的只读沙箱本来就能跑只读命令，这个选项对它不起作用。只读模式下拒绝能改文件或跑任意代码的开头：`rm`、`mv`、`cp`、`sed`、`awk`、`find`、`tee`、`xargs`、`env`、各种 shell、解释器和编辑器（`python`、`node`、`gawk`、`vim` 等）、替别的命令跑的包装命令和调试器（`command`、`nice`、`timeout`、`xcrun`、`npx`、`uv run`、`gdb` 等）、下载解压这类本职写文件的（`curl`、`wget`、`tar`、`unzip`、`patch`、`rsync` 等）、装包（`npm install`、`pip install`、`cargo install` 等；`npm test` 这类跑项目自己脚本的照样放行）、以 `VAR=值` 开头的、会改东西的 git 子命令（`push`、`commit`、`reset`、`checkout`、`clean`、`branch`、`config`、`add`、`fetch` 等）、`git` 后面直接跟选项的，以及含 `>` `;` `&` `|` 反引号 `$(` 的。任何模式下都拒绝含括号、`*`、换行的（会把放行规则弄坏）。这只挡明显的写法，不是沙箱；真正的保护是各家自己的只读模式。
 
 输出：问一家时回答直接打在标准输出，最后一行（标准错误）是「哪家 · 模型 · 秒数 · token」；问几家时每家一节。调用前标准错误里先有一行「预计花费」：每家启动开销（Antigravity 约 3 万、Claude 约 5 万、Codex 约 1.5 万 token）加问题字数 ÷ 3，只是量级。估算和对方报的实际用量都记在 `~/.cross-ai/calls.jsonl`（不记问题原文）。全部失败时退出码 1。
 
@@ -145,7 +146,7 @@ cross-ai transfer --to agy --dry-run            # 只说会做什么、花多少
 
 | 方向 | 怎么做 | 属于 | 之后 |
 |---|---|---|---|
-| Claude Code → Codex | Codex 官方的导入接口（`codex app-server` 的 `externalAgentConfig/import`），原样导入 | **官方** | Codex 桌面版列表里点开，或 `codex resume <ID>` |
+| Claude Code → Codex | Codex 官方的导入接口（`codex app-server` 的 `externalAgentConfig/import`），原样导入；记录里有疑似密钥时导入隐去了密钥的副本（新的会话 ID，临时放进 `~/.claude/projects/`，导完就删，原记录不动） | **官方** | Codex 桌面版列表里点开，或 `codex resume <ID>` |
 | Antigravity → Codex | 先合成一份 Claude Code 格式的记录，临时放进 `~/.claude/projects/`，走同一个官方导入，导完就删 | **合成 + 官方导入** | 同上 |
 | Codex → Claude Code、Antigravity → Claude Code | 在 `~/.claude/projects/<目录>/` 里新写一份 Claude Code 会话 | **合成** | `cd <目录> && claude --resume <ID>`（桌面版侧栏里看不到） |
 | Claude Code → Antigravity、Codex → Antigravity | Antigravity 没有导入接口：把记录整理成 Markdown 存进 `~/.cross-ai/transfers/`，用一次 `agy --print --add-dir` 开新对话让它读完，只回 OK | **播种**（要调一次模型） | `agy --conversation <ID>` |
@@ -240,7 +241,7 @@ Antigravity 的 IDE 版和命令行版（`agy`）两边的对话都读。定时�
 | Codex | `$CODEX_HOME/hooks.json` | `UserPromptSubmit`、`Stop`（要在 `/hooks` 里信任一次） | 15 秒 |
 | Antigravity | `~/.gemini/config/hooks.json`（`cross-ai-sync` 组） | `PreInvocation`、`Stop` | 10 秒 |
 
-每次触发先增量同步，最多约 2 秒：超过 8 MB 的记录和 `.zst` 压缩记录不在钩子里读，交给后台的 `ai_sync.py once`，下一次触发时附上（所以几百 MB 的长对话也不会拖慢钩子）。发消息时（Stop 只同步），附上另外两家在「这段对话上次附过之后」的新动态（按每段对话已经附过的版本算，同步慢了一步的动态下一次照样附上）：最多 3 段对话（配置项 `inject_max_items`），其中前两段用交接卡（合计不超过 2500 字），其余的用几行摘要（标题、最后一句、完整记录在哪）；外加那两家新记下的记忆（最多 3 条，每条一句话）。一段对话第一次触发时往回看 30 分钟。Antigravity 同一轮里重复触发不重复附（同一轮按 `lastUserInput` 认，只记哈希；`Stop` 之后算新的一轮）。被 cross-ai 调起的子进程里（`CROSS_AI_DEPTH` ≥ 1）什么都不做。钩子出错（包括配置写错类型）只记日志，照样输出那家要的空结果，不会让那家报错。
+每次触发先增量同步，最多约 2 秒：超过 8 MB 的记录和 `.zst` 压缩记录不在钩子里读，交给后台的 `ai_sync.py once`，下一次触发时附上（所以几百 MB 的长对话也不会拖慢钩子）。发消息时（Stop 只同步），附上另外两家在「这段对话上次附过之后」的新动态（按每段对话已经附过的版本算，同步慢了一步的动态下一次照样附上）：最多 3 段对话（配置项 `inject_max_items`），其中前两段用交接卡（合计不超过 2500 字），其余的用几行摘要（标题、最后一句、完整记录在哪）；外加那两家新记下的记忆（最多 3 条，每条一句话）。一段对话第一次触发时往回看 30 分钟。Antigravity 同一轮里重复触发不重复附（同一轮按 `lastUserInput` 认，只记哈希；`Stop` 之后、或同一句话隔了 10 分钟以上，算新的一轮）。被 cross-ai 调起的子进程里（`CROSS_AI_DEPTH` ≥ 1）什么都不做。钩子出错（包括配置写错类型）只记日志，照样输出那家要的空结果，不会让那家报错。
 
 另外两句可能附上的：某家记录读不出来的 ⚠ 提示（每家每天一次）；你这家最紧的额度窗口只剩配置项 `quota_warn_percent`（默认 15）% 或更少时的额度提醒（带重置时间、另外两家剩多少、建议 `cross-ai transfer --to <最宽裕的一家>`；同一窗口重置前只提醒一次；Antigravity 只看配置项 `agy_quota_group` 那组模型，默认 Gemini）。额度提醒只读缓存，不起进程；`watch` 每 10 分钟刷新一次缓存。
 
@@ -248,7 +249,7 @@ Antigravity 的 IDE 版和命令行版（`agy`）两边的对话都读。定时�
 
 **摘要文件**（`--digest`，可选）：配置项 `digest` 还没设时设成 `~/.claude/rules/cross-ai-recent.md` 和 `~/.gemini/config/rules/cross-ai-recent.md`（只给装了的那家）。每次同步写一份「另外两家最近的对话（最多 6 段）和新增记忆（最多 8 条）」，不超过 6 KB；Antigravity 那份开头带 `trigger: always_on`。这样不靠钩子，每次对话也能读到。同名文件不是 cross-ai 写的就不覆盖；`uninstall` 只删带 cross-ai 标记的。
 
-**⚠ 健康提示**：每家最近 3 天里有动静、大于 1 KB 的最新记录，如果解析出错、解析出 0 个回合，或者有记录文件却一个会话都列不出来，`RECENT.md` 顶上、`status` 里都有 ⚠，钩子每天提醒一次。多半是那家升级改了格式，更新 cross-ai 后自动恢复。
+**⚠ 健康提示**：每家最近 3 天里有动静、大于 1 KB 的最新记录，如果解析或导出出错、解析出 0 个回合（刚打开、还没说话的对话不算），或者有记录文件却一个会话都列不出来，`RECENT.md` 顶上、`status` 里都有 ⚠，钩子每天提醒一次。多半是那家升级改了格式，更新 cross-ai 后自动恢复。
 
 **后台常驻**（`--daemon`，可选；钩子本身已经会同步）：
 
@@ -256,7 +257,7 @@ Antigravity 的 IDE 版和命令行版（`agy`）两边的对话都读。定时�
 - Linux：写 `~/.config/systemd/user/cross-ai-sync.service`，启用命令（`systemctl --user daemon-reload && systemctl --user enable --now cross-ai-sync.service`）打印出来由你自己运行。
 - Windows：只打印一行 `schtasks` 建议（实验性，没测过）。
 
-**`--home PATH`**：数据目录不用默认的 `~/.cross-ai` 时用。它会写进钩子命令（`/usr/bin/env CROSS_AI_HOME=… python3 -I …/ai_sync.py hook …`，钩子不一定继承你 shell 里的环境变量）和后台常驻；`uninstall` 时给同一个目录。`--python PATH` 指定钩子和常驻任务用哪个 Python（默认就是运行 install 的那个）。
+**`--home PATH`**：数据目录不用默认的 `~/.cross-ai` 时用。它会写进钩子命令（`/usr/bin/env CROSS_AI_HOME=… python3 -I …/ai_sync.py hook …`，钩子不一定继承你 shell 里的环境变量）和后台常驻；`uninstall` 不写 `--home` 时从装好的钩子命令里认出这个目录（写同一个也行），`cross-ai statusline install` 和 `cross-ai check` 也跟着用它，已经装好的 cross-ai 状态栏在 `install --home` 时改成写到这个目录（钩子在那里读额度）。`--python PATH` 指定钩子和常驻任务用哪个 Python（默认就是运行 install 的那个）。
 
 **给包装脚本用**：`import ai_sync; ai_sync.hook_context(host, event, payload)` 返回钩子要附上的文字（不打印），`host` 是 `claude` / `codex` / `agy`，`event` 是 `prompt` / `pre` / `stop`。
 

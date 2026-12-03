@@ -55,7 +55,7 @@ cross-ai check                                       # are the three installed a
 
 Common `ask` options: `--cwd DIR` (the other app's working directory), `--file PATH` (paste the file's content, repeatable), `--context PATH` (handoff notes), `--write` (allow file changes; one target only), `--model` (default: what config `default_models` sets for that app), `--effort low|medium|high`, `--timeout SECONDS` (default 900), `--out PATH`.
 
-`--allow-cmd "git log"` (for `ask` and `review`, repeatable): lets the other app run commands that start with this prefix (compared word by word, so `git log` also allows `git log --oneline`). By default Antigravity and Claude cannot run a single terminal command here; add it only when they need to run tests or look at git history themselves. Codex's read-only sandbox already runs read-only commands, so it has no effect there. In read-only mode, prefixes that can change files or run arbitrary code are refused (`rm`, `mv`, `sed`, `find`, `git push`/`commit`/`checkout`, interpreters such as `python`, anything containing `>` `;` `|` `&`).
+`--allow-cmd "git log"` (for `ask` and `review`, repeatable): lets the other app run commands that start with this prefix (compared word by word, so `git log` also allows `git log --oneline`). By default Antigravity and Claude cannot run a single terminal command here; add it only when they need to run tests or look at git history themselves. Codex's read-only sandbox already runs read-only commands, so it has no effect there. In read-only mode, prefixes that can change files or run arbitrary code are refused (`rm`, `mv`, `sed`, `find`, `git push`/`commit`/`checkout`, interpreters such as `python`, file writers such as `curl`/`tar`, package installs such as `npm install`, anything containing `>` `;` `|` `&`).
 
 Before each call the script prints an "Estimated cost" line on standard error (each app's start-up overhead + prompt characters / 3; an order of magnitude only); for background jobs that line shows up in `cross-ai status` / `result`.
 
@@ -86,7 +86,7 @@ In Claude Code you can also just use Bash's background mode; in Codex and Antigr
 
 | Direction | How | How to continue |
 |---|---|---|
-| Claude Code → Codex | Codex's official "import Claude Code conversation" API, imported as is | Open it from the list in the Codex app, or `codex resume <ID>` |
+| Claude Code → Codex | Codex's official "import Claude Code conversation" API, imported as is (a redacted copy if it contains likely secrets) | Open it from the list in the Codex app, or `codex resume <ID>` |
 | Antigravity → Codex | First synthesizes a Claude Code-format transcript, then uses the same official import (the temporary file is deleted afterwards) | Same as above |
 | Codex / Antigravity → Claude Code | Writes a new Claude Code session in `~/.claude/projects/<folder>/` | `cd <dir> && claude --resume <ID>` |
 | Claude Code / Codex → Antigravity | Antigravity has no import API: one `agy --print` call opens a new conversation that reads the prepared transcript and a handoff summary and replies only OK | `agy --conversation <ID>` |

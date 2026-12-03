@@ -116,6 +116,7 @@ class McpSecretArgsTest(Base):
 SID = "33333333-4444-4555-8666-777777777777"
 ANT = "sk-ant-" + "k" * 30
 AKIA = "AKIAABCDEFGHIJKLMNOP"
+AWS_SECRET = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"  # AWS 文档里的示例值
 
 
 class TransferToCodexTest(Base):
@@ -178,6 +179,16 @@ class TransferToCodexTest(Base):
         self.assertEqual({json.loads(l)["sessionId"] for l in imp["content"].splitlines()}, {copy_sid})
         self.assertEqual(self.orig.read_bytes(), self.orig_bytes)
         self.assertEqual(sorted(p.name for p in self.projects.rglob("*") if p.is_file()), [self.orig.name])
+
+    def test_claude_to_codex_redacts_an_aws_secret_access_key(self):
+        """S6：AWS 的 secret access key 没有前缀，只有它也要导入隐去了的副本（它在 review 的复现里，之前漏了）。"""
+        text = self.orig_bytes.decode().replace(ANT, "nothing").replace(f"AWS_ACCESS_KEY_ID={AKIA}", f"AWS_SECRET_ACCESS_KEY={AWS_SECRET}")
+        self.orig.write_text(text, encoding="utf-8")
+        self.run_xai("transfer", "--from", "claude", "--to", "codex", "--session", SID[:8], "--cwd", str(self.proj))
+        imp = self.rows("codex-import")[0]
+        self.assertNotEqual(os.path.realpath(imp["path"]), str(self.orig))
+        self.assertNotIn(AWS_SECRET, imp["content"])
+        self.assertIn("[已隐去]", imp["content"])
 
     def test_claude_to_codex_without_secrets_imports_the_original(self):
         self.orig.write_text(self.orig_bytes.decode().replace(ANT, "nothing").replace(AKIA, "nothing"), encoding="utf-8")

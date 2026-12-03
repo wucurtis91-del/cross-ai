@@ -55,7 +55,7 @@ cross-ai check                                     # 三家装了没、登录了
 
 `ask` 常用选项：`--cwd DIR`（对方的工作目录）、`--file PATH`（贴原文，可重复）、`--context PATH`（交接说明）、`--write`（允许改文件，只能交给一家）、`--model`（不写就用配置项 `default_models` 给这家配的）、`--effort low|medium|high`、`--timeout 秒`（默认 900）、`--out PATH`。
 
-`--allow-cmd "git log"`（`ask` 和 `review` 都能用，可重复）：让对方运行以这段开头的命令（按词比开头，`git log` 也放行 `git log --oneline`）。Antigravity 和 Claude 默认在这里一条终端命令都跑不了，要它们自己跑测试、查 git 历史时才加；Codex 的只读沙箱本来就能跑只读命令，对它不起作用。只读时拒绝能改文件或跑任意代码的开头（`rm`、`mv`、`sed`、`find`、`git push`/`commit`/`checkout`、`python` 等解释器、含 `>` `;` `|` `&` 的）。
+`--allow-cmd "git log"`（`ask` 和 `review` 都能用，可重复）：让对方运行以这段开头的命令（按词比开头，`git log` 也放行 `git log --oneline`）。Antigravity 和 Claude 默认在这里一条终端命令都跑不了，要它们自己跑测试、查 git 历史时才加；Codex 的只读沙箱本来就能跑只读命令，对它不起作用。只读时拒绝能改文件或跑任意代码的开头（`rm`、`mv`、`sed`、`find`、`git push`/`commit`/`checkout`、`python` 等解释器、`curl`/`tar` 这类写文件的、`npm install` 这类装包的、含 `>` `;` `|` `&` 的）。
 
 调用前，脚本在标准错误先打一行「预计花费」（每家启动开销 + 问题字数 ÷ 3，只是量级）；放后台的任务，这一行在 `cross-ai status` / `result` 里看得到。
 
@@ -86,7 +86,7 @@ Claude Code 里也可以直接用 Bash 的后台运行；Codex 和 Antigravity �
 
 | 方向 | 怎么转 | 之后怎么接着聊 |
 |---|---|---|
-| Claude Code → Codex | Codex 官方「导入 Claude Code 对话」接口，原样导入 | Codex 桌面版列表里点开，或 `codex resume <ID>` |
+| Claude Code → Codex | Codex 官方「导入 Claude Code 对话」接口，原样导入（有疑似密钥时导入隐去了密钥的副本） | Codex 桌面版列表里点开，或 `codex resume <ID>` |
 | Antigravity → Codex | 先合成一份 Claude Code 格式的记录，再走同一个官方导入（临时文件导完就删） | 同上 |
 | Codex / Antigravity → Claude Code | 在 `~/.claude/projects/<目录>/` 里新写一份 Claude Code 会话 | `cd <目录> && claude --resume <ID>` |
 | Claude Code / Codex → Antigravity | Antigravity 没有导入接口：用一次 `agy --print` 开新对话，让它读整理好的记录和交接摘要，只回 OK | `agy --conversation <ID>` |

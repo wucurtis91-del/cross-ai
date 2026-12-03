@@ -17,6 +17,7 @@
 - Antigravity 命令行版（`~/.gemini/antigravity-cli`）的对话也读。
 - 后台任务在 Windows 上也能跑（实验性，没测过）。
 - 英文模式：`CROSS_AI_LANG=en` 或配置项 `"lang": "en"` 时整个命令行都是英文，发给别家的提示也是英文；`install.sh --lang en` 装英文版 skill（`SKILL.en.md`）。导出的 Markdown 仍固定是中文。
+- 发布前审查修正（每条都有回归测试）：钩子有 2 秒上限，8 MB 以上和 .zst 记录交给后台同步、中途存进度；配置写错类型、非 UTF-8 输出、锁被占着都不会让钩子出错或重复 / 漏附；标题、工具摘要、记忆摘要、AWS secret access key 也隐去，Claude Code → Codex 有密钥时导入隐去了的副本；Antigravity 读不截断的 `transcript_full.jsonl`，Codex 记录里的 U+2028 不再丢消息；只读调用 Claude 不读项目设置（`--setting-sources user` / `--restricted`），Codex 关掉 MCP、apps、浏览器等工具；`--allow-cmd` 挡住包装命令、大小写、`VAR=值`、装包和下载解压；`--background` 的缩写和相对路径；install / uninstall 认 `{}`、保留权限和符号链接、不动读不懂的 Antigravity 钩子文件、`--home` 贯穿状态栏和 uninstall；`install.sh` 认 `CODEX_HOME`、不动不是自己建的文件、英文帮助；换界面语言重写交接卡和摘要。
 - 内部：三家记录的解析集中到 `xai_transcripts.py`，共用工具在 `xai_common.py`，扩展命令用 `register(sub)` 自动加载；`tests/golden` 保证导出和 v0.1 一字不差。
 
 **English**
@@ -34,6 +35,7 @@
 - Antigravity CLI conversations (`~/.gemini/antigravity-cli`) are read too.
 - Background jobs also work on Windows (experimental, untested).
 - English mode: with `CROSS_AI_LANG=en` or config `"lang": "en"` the whole CLI is English, including prompts sent to the other apps; `install.sh --lang en` installs the English skill (`SKILL.en.md`). Exported Markdown stays Chinese.
+- Pre-release review fixes (each with a regression test): hooks have a 2-second budget and hand transcripts over 8 MB and `.zst` ones to a background sync that saves progress as it goes; wrong config types, a non-UTF-8 stdout and a held lock no longer break hooks or cause missed / repeated attachments; titles, tool and memory summaries and AWS secret access keys are redacted too, and Claude Code → Codex imports a redacted copy when there are secrets; Antigravity is read from the untruncated `transcript_full.jsonl`, and U+2028 no longer drops Codex messages; read-only Claude calls skip project settings (`--setting-sources user` / `--restricted`) and read-only Codex calls turn off MCP servers, apps and browser tools; `--allow-cmd` refuses wrappers, case tricks, `VAR=value`, package installs and download/unpack tools; abbreviated `--background` and relative paths work; install / uninstall accept `{}`, keep file modes and symlinks, leave an unparseable Antigravity hooks file alone, and `--home` carries through to the status line and uninstall; `install.sh` honours `CODEX_HOME`, leaves entries it did not create alone and has English help; switching the UI language re-renders cards and digests.
 - Internals: all transcript parsing lives in `xai_transcripts.py`, shared helpers in `xai_common.py`, extension commands load through `register(sub)`; `tests/golden` keeps exports byte-identical to v0.1.
 
 ## 0.1.0 (2026-12-03)

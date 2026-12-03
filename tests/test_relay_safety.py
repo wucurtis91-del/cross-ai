@@ -182,9 +182,19 @@ class AllowCmdWrapperTest(unittest.TestCase):
             with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
                 cross_ai.allowed_commands([prefix], False)
 
+    def test_other_runners_interpreters_and_file_writers_are_refused(self):
+        """S4（复核时补的）：同一类的漏网之鱼——别的包装命令和调试器、awk 的其他版本和别的解释器、编辑器、
+        下载解压这类本职写文件的、装包、会改仓库的 git 子命令。"""
+        for prefix in ("unshare rm", "pkexec rm", "sg wheel rm", "gdb", "lldb", "expect", "gawk", "mawk", "lua", "tclsh",
+                       "Rscript", "swift", "java", "ed", "ex", "vim", "emacs", "curl", "wget -q", "tar", "unzip", "patch",
+                       "rsync", "scp", "npm install", "npm i", "pip install", "pip", "uv pip install", "uv sync",
+                       "cargo install", "go", "go get", "brew install", "git add", "git init", "git fetch", "git remote",
+                       "git format-patch", "git archive", "git reflog", "git submodule"):
+            self.assertIsNotNone(cross_ai._write_capable(prefix), prefix)
+
     def test_plain_read_commands_still_allowed(self):
         ok = ["git log", "git diff --stat", "ls", "cat", "rg", "npm test", "pytest -q", "cargo test", "go test ./...",
-              "uv pip list", "make check"]
+              "uv pip list", "make check", "pip list", "exa", "git show", "git blame", "git status", "npm run lint"]
         self.assertEqual(cross_ai.allowed_commands(ok, False), ok)
 
 

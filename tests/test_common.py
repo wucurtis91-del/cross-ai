@@ -71,6 +71,12 @@ class CommonTest(unittest.TestCase):
         self.assertEqual(xc.redact(text), new)
         self.assertEqual(xc.redact(None), "")
         self.assertEqual(xc.redact("-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----"), "[已隐去]")
+        # AWS secret access key（没有前缀，只认「键名 = 值」的写法）：环境变量、~/.aws/credentials、aws sts 的 JSON
+        aws = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        for line in (f"AWS_SECRET_ACCESS_KEY={aws}", f"aws_secret_access_key = {aws}", f'"SecretAccessKey": "{aws}"',
+                     f"export AWS_SECRET_ACCESS_KEY='{aws}'"):
+            self.assertNotIn(aws, xc.redact(line), line)
+        self.assertEqual(xc.redact("set the secret access key in ~/.aws"), "set the secret access key in ~/.aws")
 
     def test_en_marks(self):
         """英文模式下把解析时写进正文的中文标记换成英文；别的字不动。"""

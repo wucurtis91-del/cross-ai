@@ -76,13 +76,31 @@ WRITE_CMDS = (
     "busybox", "open", "launchctl", "systemd-run", "runuser", "fakeroot", "firejail", "parallel", "entr", "trap",
     "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "python", "python3", "node", "deno", "bun", "ruby",
     "perl", "php", "osascript", "pwsh", "powershell", "cmd",
+    # 别的「替你跑另一个命令」的包装命令、调试器，和能跑任意代码的解释器（awk 的各个版本、lua、java……）、编辑器
+    "unshare", "nsenter", "pkexec", "sudoedit", "run0", "sg", "newgrp", "chpst", "setpriv", "prlimit", "numactl",
+    "cpulimit", "faketime", "torsocks", "proxychains", "proxychains4", "strace", "ltrace", "valgrind", "dtruss",
+    "sandbox-exec", "bwrap", "proot", "xdg-open", "expect", "gdb", "lldb", "watchexec", "nodemon", "hyperfine", "wsl",
+    "gawk", "mawk", "nawk", "lua", "luajit", "tclsh", "wish", "julia", "rscript", "swift", "java", "jshell", "irb",
+    "ipython", "jupyter", "ed", "ex", "vi", "vim", "nvim", "emacs", "nano",
+    # 下载、解压、打补丁、同步文件这类本职就是写文件的
+    "curl", "wget", "tar", "zip", "unzip", "gzip", "gunzip", "bzip2", "xz", "7z", "patch", "rsync", "scp", "sftp",
+    "ditto", "cpio", "split", "csplit", "rename", "chgrp", "chflags", "xattr", "setfacl", "mkfifo", "mknod",
     # 包管理器 / 环境管理器里「替你跑任意命令」的写法（npm test、cargo test 这类跑项目自己脚本的照样放行）
     "npx", "bunx", "pnpx", "uvx", "pipx", "npm exec", "npm x", "pnpm exec", "pnpm dlx", "yarn exec", "yarn dlx",
     "uv run", "uv tool run", "poetry run", "pipenv run", "conda run", "mamba run", "micromamba run", "mise exec",
     "mise x", "asdf exec", "direnv exec", "nix run", "nix shell", "nix develop", "nix-shell", "devbox run", "ssh",
+    # 装包（会改环境，还会跑包自带的安装脚本）
+    "npm install", "npm i", "npm ci", "npm uninstall", "npm update", "npm publish", "pnpm install", "pnpm i",
+    "pnpm add", "pnpm remove", "yarn add", "yarn install", "yarn remove", "pip install", "pip3 install",
+    "pip uninstall", "pip3 uninstall", "uv pip install", "uv pip uninstall", "uv add", "uv remove", "uv sync",
+    "poetry install", "poetry add", "cargo install", "cargo add", "go install", "go get", "gem install",
+    "brew install", "brew uninstall", "brew upgrade",
     "git push", "git commit", "git reset", "git checkout", "git clean", "git restore", "git switch", "git stash",
     "git rebase", "git merge", "git pull", "git apply", "git am", "git cherry-pick", "git revert", "git rm", "git mv",
-    "git branch", "git tag", "git config", "git worktree", "git update-ref",
+    "git branch", "git tag", "git config", "git worktree", "git update-ref", "git add", "git init", "git clone",
+    "git fetch", "git submodule", "git remote", "git format-patch", "git archive", "git bundle", "git notes", "git gc",
+    "git prune", "git lfs", "git filter-branch", "git bisect", "git replace", "git sparse-checkout", "git update-index",
+    "git symbolic-ref", "git fast-import", "git reflog",
 )
 SHELL_META_RE = re.compile(r"[>;&|`]|\$\(")  # 重定向、串联命令、命令替换
 RULE_BREAK_RE = re.compile(r"[()*\x00-\x08\x0a-\x1f\x7f]")  # 会把 command(…) / Bash(…:*) 规则弄坏的括号、通配符、换行等

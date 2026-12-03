@@ -1328,8 +1328,8 @@ def main():
     i.add_argument("--python", metavar="PATH", help=T("钩子和常驻任务用的 Python（默认就是现在运行这个脚本的）",
                                                       "Python for the hooks and the background task (default: the one running this script)"))
     u = sub.add_parser("uninstall", help=T("去掉 install 加的钩子、常驻任务和摘要文件", "Remove the hooks, background task and digest files install added"))
-    u.add_argument("--home", metavar="PATH", help=T("install 时用了 --home 的话，这里给同一个目录（用来找摘要文件的配置）",
-                                                    "If install used --home, give the same directory (to find the digest settings)"))
+    u.add_argument("--home", metavar="PATH", help=T("install 时用了 --home 的话，这里给同一个目录（不给就从装好的钩子命令里找）",
+                                                    "If install used --home, the same directory (default: found in the installed hook commands)"))
     sub.add_parser("status", help=T("看各家导出了多少、钩子装了没", "Show export counts and whether the hooks are installed"))
     args = ap.parse_args()
     if args.cmd == "once":

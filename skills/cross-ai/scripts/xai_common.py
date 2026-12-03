@@ -173,9 +173,12 @@ def T(zh, en):
 # ---------------------------------------------------------------- 隐去密钥
 
 # 只收误报很少的格式：各家 API key / token 前缀、私钥块、AWS key。
+# AWS 的 secret access key 本身没有前缀（40 个 base64 字符），只认「secret_access_key = 值」这种写法
+# （环境变量、~/.aws/credentials、aws sts 的 JSON 输出），连键名一起隐去。不要加捕获组：xai_mcp 用 findall。
 SECRET_RE = re.compile(
     r"sk-ant-[\w-]{10,}|sk-(?:proj-)?[A-Za-z0-9_-]{32,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}"
     r"|AIza[\w-]{30,}|ya29\.[\w-]{20,}|xox[abpr]-[\w-]{10,}|(?:sk|rk)_live_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}"
+    r"|(?i:(?:aws_?)?secret_?access_?key)[\"']?\s*[:=]\s*[\"']?[A-Za-z0-9/+]{40}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----|-----BEGIN [A-Z ]*PRIVATE KEY-----"
 )
 REDACTED = "[已隐去]"  # 导出的记录、交接卡、钩子里用它（固定中文，导出格式由 golden 测试钉住）
