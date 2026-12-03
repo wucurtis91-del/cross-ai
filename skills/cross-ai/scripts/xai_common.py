@@ -1,16 +1,23 @@
-"""cross-ai 各模块共用的小工具：路径、配置、中英文提示、JSON 读写、隐去密钥、文件锁、调外部命令。
+"""cross-ai 各模块共用的小工具：路径、配置、中英文提示、JSON 读写、隐去密钥、文件锁、调外部命令、
+花费估算、后台进程（含 Windows 的写法）。
 只用标准库（3.9+）。扩展模块（xai_*.py）从这里拿工具，不要 import cross_ai（它是以 __main__ 运行的）。
 
 路径有两种用法：
 - 常量 HOME / DATA / CONFIG / CODEX_HOME：导入时按当时的环境变量算一次，脚本里直接用；
 - 函数 home() / data_dir() / config_path() / codex_home()：每次调用重新读环境变量，测试里改了 HOME 也跟得上。
 DATA = $CROSS_AI_HOME，没设就是 ~/.cross-ai。
+
+Windows：实验性，没有测试过。后台任务和取消用 Windows 自己的办法（新进程组 + taskkill），不会因为缺
+os.killpg / os.setsid 而崩。
 """
 import contextlib
 import json
+import math
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -24,6 +31,7 @@ except ImportError:  # Windows 等没有 fcntl 的系统：退回到「锁文件
 
 
 VERSION = "0.2.0"
+IS_WINDOWS = os.name == "nt"  # 函数里每次现读这个名字，测试可以改它来走 Windows 的分支
 
 
 # ---------------------------------------------------------------- 路径
@@ -48,6 +56,24 @@ HOME = home()
 DATA = data_dir()
 CONFIG = config_path()
 CODEX_HOME = codex_home()
+
+# 在双引号里会被 shell 另作解释的字符（$ ` \ " 换行；! 在交互式 bash / zsh 里是历史展开，也躲开）
+_DQ_UNSAFE = re.compile(r"[$`\\\"!\n\r]")
+
+
+def shell_path(p):
+    """给人复制进终端的路径（比如 `cd <这里> && claude --resume …`）。
+
+    家目录下、不用转义的写成 ~/…；要加引号的写成 "$HOME/…"——引号里的 ~ 不会展开，所以绝不写 '~/…'；
+    别的（家目录外，或带 $ ` \\ " ! 这类字符）整个原样加单引号。"""
+    p, h = str(p), str(home()).rstrip("/")
+    if h and (p == h or p.startswith(h + "/")):
+        rest = p[len(h):]
+        if not rest or shlex.quote(rest) == rest:
+            return "~" + rest
+        if not _DQ_UNSAFE.search(rest):
+            return f'"$HOME{rest}"'
+    return shlex.quote(p)
 
 
 # ---------------------------------------------------------------- JSON / 配置
@@ -207,6 +233,111 @@ def log_event(entry, name="calls.jsonl"):
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except OSError:
         pass
+
+
+# ---------------------------------------------------------------- 花费估算、默认模型
+
+# 每次调用光启动（系统提示、工具说明）大约就花这么多 token；Claude 按 cross-ai 加的 --strict-mcp-config
+# --disable-slash-commands 算（不加载 MCP 和 skill 列表）。问题本身按每 3 个字符 1 个 token 粗算。
+COST_BASE = {"agy": 30_000, "claude": 50_000, "codex": 15_000}
+VENDOR_KEYS = {"codex": "codex", "claude": "claude", "agy": "agy", "antigravity": "agy", "gemini": "agy"}
+
+
+def estimate_cost(target, prompt_chars):
+    """调用一次 target（codex / claude / agy）预计花的 token：启动开销 + 问题字数 / 3。只是量级，不是账单。"""
+    return COST_BASE.get(target, 0) + math.ceil(max(0, int(prompt_chars or 0)) / 3)
+
+
+def default_model(target, cfg=None):
+    """config.json 的 default_models 里给 target 配的模型（没配返回 None）。键可以写 agy / antigravity / gemini。"""
+    models = (load_config() if cfg is None else cfg).get("default_models")
+    if not isinstance(models, dict):
+        return None
+    for key, value in models.items():
+        if VENDOR_KEYS.get(str(key).strip().lower()) == target and isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def as_int(v):
+    """"1,234" / 1234 / "1234" -> 1234；不是数就 None（调用记录里 tokens 统一记成整数）。"""
+    try:
+        return int(str(v).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------- 后台进程（macOS / Linux / Windows）
+# Windows 没有 os.setsid / os.killpg / os.getpgid，os.kill(pid, 0) 在 Windows 上还会直接把进程结束掉，
+# 所以这些都分开写。Windows 的部分是实验性的，没有在 Windows 上测试过。
+
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+CREATE_NO_WINDOW = 0x08000000
+_STILL_ACTIVE = 259
+
+
+def detached_popen_kwargs():
+    """后台任务进程要和当前终端脱开、自成一组（取消时整组停掉）：传给 subprocess.Popen 的参数。"""
+    if IS_WINDOWS:
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", CREATE_NEW_PROCESS_GROUP)
+        return {"creationflags": flags | getattr(subprocess, "CREATE_NO_WINDOW", CREATE_NO_WINDOW)}
+    return {"start_new_session": True}
+
+
+def process_group():
+    """当前进程的进程组号；Windows 没有这个概念，返回 None。"""
+    if IS_WINDOWS or not hasattr(os, "getpgid"):
+        return None
+    try:
+        return os.getpgid(0)
+    except OSError:
+        return None
+
+
+def pid_alive(pid):
+    """进程还在不在。不发任何会结束进程的信号（Windows 上的 os.kill 会直接结束进程，所以不用它）。"""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                return bool(k32.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == _STILL_ACTIVE
+            finally:
+                k32.CloseHandle(h)
+        except (ImportError, AttributeError, OSError):
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:  # 进程在，只是不归我们管
+        return True
+    except OSError:
+        return False
+
+
+def kill_tree(pid, pgid=None):
+    """停掉后台任务：macOS / Linux 给整个进程组发 SIGTERM；Windows 用 taskkill /T /F 停掉整棵进程树。
+    停不了抛 OSError（说明在异常信息里）。"""
+    if IS_WINDOWS:
+        p = run(["taskkill", "/T", "/F", "/PID", str(int(pid))], "", None, None, 30)
+        if p is None or p.returncode != 0:
+            raise OSError(tail((p.stderr or p.stdout) if p else "taskkill timed out", 300) or "taskkill failed")
+        return
+    sig = getattr(signal, "SIGTERM", 15)
+    if pgid and hasattr(os, "killpg") and int(pgid) != process_group():  # 别把自己所在的组也停了
+        os.killpg(int(pgid), sig)
+    else:
+        os.kill(int(pid), sig)
 
 
 # ---------------------------------------------------------------- 文件锁

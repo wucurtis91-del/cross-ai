@@ -182,6 +182,150 @@ class CrossAITest(unittest.TestCase):
         p = self.run_xai("jobs", check=0)
         self.assertIn(jid, p.stdout)
 
+    @unittest.skipIf(os.name == "nt", "进程组是 POSIX 的；Windows 分支在 test_relay.py 里模拟")
+    def test_cancel_background_job_stops_the_whole_group(self):
+        p = self.run_xai("ask", "--to", "codex", "--background", "slow", env_extra={"FAKE_SLEEP": "30"}, check=0)
+        jid = re.search(r"已在后台开始：([\w-]+)", p.stdout).group(1)
+        spec_path = self.home / ".cross-ai" / "jobs" / f"{jid}.json"
+        deadline = time.time() + 20
+        while time.time() < deadline and "pid" not in json.loads(spec_path.read_text()):
+            time.sleep(0.1)
+        while time.time() < deadline and not self.calls("codex"):  # 等假 codex 真的开始睡
+            time.sleep(0.1)
+        spec = json.loads(spec_path.read_text())
+        self.assertIsInstance(spec["pgid"], int)
+        p = self.run_xai("cancel", jid, check=0)
+        self.assertIn("已取消", p.stdout)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                os.killpg(spec["pgid"], 0)
+            except OSError:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("后台任务的进程组还在")
+        self.assertEqual(json.loads(spec_path.read_text())["status"], "cancelled")
+        self.assertIn("cancelled", self.run_xai("status", jid, check=0).stdout)
+
+    # ---------------------------------------------------------------- --allow-cmd
+    def test_allow_cmd_agy_read_only_uses_settings_and_keeps_sandbox(self):
+        p = self.run_xai("ask", "--to", "agy", "--allow-cmd", "git log", "--allow-cmd", "  ls  ", "q", check=0)
+        self.assertIn("allow=command(git log)|command(ls)", p.stdout)
+        argv = self.calls("agy")[0]["argv"]
+        self.assertEqual(json.loads(argv[argv.index("--settings") + 1]),
+                         {"permissions": {"allow": ["command(git log)", "command(ls)"]}})
+        self.assertEqual(argv[argv.index("--mode") + 1], "plan")
+        self.assertIn("--sandbox", argv)
+        self.assertIn("只能运行以这些开头的终端命令：`git log`、`ls`", argv[-1])
+        self.assertNotIn("不能运行任何终端命令", argv[-1])
+        self.assertTrue(argv[-1].startswith("--print=[cross-ai]"))  # 同步脚本靠第一行的标记认出是 cross-ai 调的
+        row = json.loads((self.home / ".cross-ai" / "calls.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(row["allow_cmds"], ["git log", "ls"])
+
+    def test_without_allow_cmd_agy_is_told_it_cannot_run_commands(self):
+        self.run_xai("ask", "--to", "agy", "q", check=0)
+        argv = self.calls("agy")[0]["argv"]
+        self.assertNotIn("--settings", argv)
+        self.assertIn("不能运行任何终端命令", argv[-1])
+
+    def test_allow_cmd_agy_write_mode(self):
+        self.run_xai("ask", "--to", "agy", "--write", "--allow-cmd", "npm test", "do it", check=0)
+        argv = self.calls("agy")[0]["argv"]
+        self.assertIn("accept-edits", argv)
+        self.assertNotIn("--sandbox", argv)
+        self.assertIn('"command(npm test)"', argv[argv.index("--settings") + 1])
+        self.assertIn("除了改文件，只能运行", argv[-1])
+
+    def test_allow_cmd_claude_read_only(self):
+        p = self.run_xai("ask", "--to", "claude", "--allow-cmd", "git log", "--allow-cmd", "rg", "q", check=0)
+        self.assertIn("FAKE-CLAUDE tools=Read,Grep,Glob,Bash allowed=Read|Grep|Glob|Bash(git log:*)|Bash(rg:*)", p.stdout)
+        argv = self.calls("claude")[0]["argv"]
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")  # 没批准的拒绝，压过用户的默认模式
+        self.assertNotIn("acceptEdits", argv)
+
+    def test_allow_cmd_claude_write_mode(self):
+        p = self.run_xai("ask", "--to", "claude", "--write", "--allow-cmd", "npm test", "q", check=0)
+        self.assertIn("tools=all allowed=Bash(npm test:*)", p.stdout)
+        argv = self.calls("claude")[0]["argv"]
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "acceptEdits")
+
+    def test_allow_cmd_is_a_no_op_for_codex(self):
+        p = self.run_xai("ask", "--to", "codex", "--allow-cmd", "git log", "q", check=0)
+        self.assertIn("对 Codex 不起作用", p.stderr)
+        argv = self.calls("codex")[0]["argv"]
+        self.assertFalse(any("git log" in x for x in argv))
+        self.assertIn("Codex", self.run_xai("ask", "--help", check=0).stdout.split("--allow-cmd", 1)[1])
+
+    def test_allow_cmd_refuses_write_capable_prefixes(self):
+        for prefix in ("rm", "rm -rf", "mv", "cp", "sed -i", "find", "git push", "git commit -m", "git reset",
+                       "git checkout", "git clean", "tee", "ls > out.txt", "git", "/bin/rm"):
+            p = self.run_xai("ask", "--to", "agy", "--allow-cmd", prefix, "q", check=2)
+            self.assertIn("只读模式下不能放行", p.stderr, prefix)
+        self.assertIn("ask --write", p.stderr)
+        self.assertEqual(self.calls(), [])  # 一家都没调
+        p = self.run_xai("review", "--to", "agy", "--allow-cmd", "git push", check=2)  # 审查总是只读
+        self.assertIn("git push", p.stderr)
+        p = self.run_xai("ask", "--to", "agy", "--background", "--allow-cmd", "rm", "q", check=2)  # 放后台之前就拦下
+        self.assertFalse((self.home / ".cross-ai" / "jobs").exists())
+
+    def test_allow_cmd_rule_breaking_characters_refused_even_with_write(self):
+        for prefix in ("*", "echo (x)", "git log\nrm -rf /", ""):
+            p = self.run_xai("ask", "--to", "agy", "--write", "--allow-cmd", prefix, "q", check=2)
+            self.assertIn("--allow-cmd" if not prefix else "不能放行", p.stderr, prefix)
+        self.assertEqual(self.calls(), [])
+
+    def test_allow_commands_from_config(self):
+        cfg = self.home / ".cross-ai" / "config.json"
+        cfg.parent.mkdir()
+        cfg.write_text(json.dumps({"allow_commands": ["git log"]}))
+        self.run_xai("ask", "--to", "agy", "--allow-cmd", "ls", "--allow-cmd", "git log", "q", check=0)
+        argv = self.calls("agy")[0]["argv"]
+        self.assertEqual(json.loads(argv[argv.index("--settings") + 1])["permissions"]["allow"],
+                         ["command(git log)", "command(ls)"])
+        cfg.write_text(json.dumps({"allow_commands": ["rm -rf"]}))
+        p = self.run_xai("ask", "--to", "agy", "q", check=2)
+        self.assertIn("config.json", p.stderr)
+        self.run_xai("ask", "--to", "agy", "--write", "q", check=0)  # 改文件模式下放行
+
+    def test_review_passes_allow_cmd(self):
+        repo = self.make_repo()
+        self.run_xai("review", "--to", "agy,claude", "--allow-cmd", "git log", cwd=repo, check=0)
+        argv = self.calls("agy")[0]["argv"]
+        self.assertIn("command(git log)", argv[argv.index("--settings") + 1])
+        self.assertIn("Bash(git log:*)", self.calls("claude")[0]["argv"])
+
+    # ---------------------------------------------------------------- 花费估算、默认模型
+    def test_cost_line_before_calling_and_estimate_vs_actual_in_log(self):
+        p = self.run_xai("ask", "--to", "agy,claude", "--from", "codex", "x" * 300, check=0)
+        rows = [json.loads(l) for l in (self.home / ".cross-ai" / "calls.jsonl").read_text().splitlines()]
+        by = {r["to"]: r for r in rows}
+        for t, base in (("agy", 30_000), ("claude", 50_000)):
+            self.assertEqual(by[t]["est_tokens"], base + -(-by[t]["prompt_chars"] // 3))
+            name = {"agy": "Antigravity", "claude": "Claude Code"}[t]
+            line = f"预计花费：{name} 约 {by[t]['est_tokens']:,} tokens"
+            self.assertIn(line, p.stderr)
+            self.assertLess(p.stderr.index(line), p.stderr.index("· 模型"))  # 先说花费，再出结果
+        self.assertEqual(by["agy"]["tokens"], 42)
+        self.assertEqual(by["claude"]["tokens"], 12)
+        p = self.run_xai("ask", "--to", "codex", "q", env_extra={"CROSS_AI_LANG": "en"}, check=0)
+        self.assertRegex(p.stderr, r"Estimated cost: Codex ~15,\d{3} tokens")
+        row = json.loads((self.home / ".cross-ai" / "calls.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(row["tokens"], 1234)
+
+    def test_default_models_from_config(self):
+        cfg = self.home / ".cross-ai" / "config.json"
+        cfg.parent.mkdir()
+        cfg.write_text(json.dumps({"default_models": {"antigravity": "agy-m", "claude": "claude-m", "codex": "codex-m"}}))
+        p = self.run_xai("ask", "--to", "agy,codex", "--from", "claude", "q", check=0)
+        agy, codex = self.calls("agy")[0]["argv"], self.calls("codex")[0]["argv"]
+        self.assertEqual(agy[agy.index("--model") + 1], "agy-m")
+        self.assertEqual(codex[codex.index("-m") + 1], "codex-m")
+        self.assertIn("· 模型 agy-m", p.stderr)
+        self.run_xai("ask", "--to", "claude", "--model", "override", "q", check=0)  # --model 优先
+        claude = self.calls("claude")[0]["argv"]
+        self.assertEqual(claude[claude.index("--model") + 1], "override")
+
     # transfer 的测试在 tests/test_transfer.py
 
     # ---------------------------------------------------------------- quota / check

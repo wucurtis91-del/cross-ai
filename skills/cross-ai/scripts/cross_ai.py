@@ -13,14 +13,16 @@
     cross_ai.py mcp status|sync                           三家的 MCP 服务器对照、补齐（xai_mcp.py）
 
 只调用各家官方命令行（codex exec / app-server、claude -p、agy --print），用它们自己的登录；
-不读取、不转发任何登录令牌。只用 Python 标准库（3.9+）。
+不读取、不转发任何登录令牌。只用 Python 标准库（3.9+）。调用前在 stderr 说一句大概花多少 token。
+Windows：实验性，没有测试过。
 """
 import argparse
+import contextlib
 import importlib
 import json
 import os
 import re
-import signal
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -35,7 +37,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import xai_common as xc  # noqa: E402
-from xai_common import (DEPTH_ENV, INSTALL_HINTS, MARK, child_env, detect_host, die, find_bin,  # noqa: E402,F401
+from xai_common import (DEPTH_ENV, INSTALL_HINTS, MARK, T, child_env, detect_host, die, find_bin,  # noqa: E402,F401
                         need, note, now_iso, run, scrub, tail)
 
 VERSION = xc.VERSION
@@ -59,6 +61,22 @@ SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 
 # Antigravity 在 plan 模式下偶尔只交回一份「计划」，等人点 Proceed，没有真正干活
 AGY_STUB_RE = re.compile(r"\b(click|press|hit)\s+[\"'“]?proceed\b|\bshall i proceed\b|\bready to proceed\?", re.I)
+
+# --allow-cmd：只读模式下不放行的命令开头（按词比，第一个词只看文件名，/bin/rm 也算 rm）。
+# 放行规则只匹配命令的开头，所以放行的开头和下面任一条「一个是另一个的开头」就拒绝：
+# git 会放行 git push，rm -r 本身就是 rm，python3 能跑任意代码。
+# 这只挡明显会改文件的写法，不是沙箱（比如 git log --output=文件 照样能写）；真正的保护是各家自己的只读模式和沙箱。
+WRITE_CMDS = (
+    "rm", "rmdir", "unlink", "mv", "cp", "dd", "tee", "touch", "mkdir", "ln", "chmod", "chown", "truncate", "shred",
+    "install", "find", "sed", "awk", "xargs", "sudo", "doas", "env", "eval", "exec", "nohup",
+    "sh", "bash", "zsh", "fish", "dash", "ksh", "python", "python3", "node", "deno", "bun", "ruby", "perl", "php",
+    "osascript", "pwsh", "powershell", "cmd",
+    "git push", "git commit", "git reset", "git checkout", "git clean", "git restore", "git switch", "git stash",
+    "git rebase", "git merge", "git pull", "git apply", "git am", "git cherry-pick", "git revert", "git rm", "git mv",
+    "git branch", "git tag", "git config", "git worktree", "git update-ref",
+)
+SHELL_META_RE = re.compile(r"[>;&|`]|\$\(")  # 重定向、串联命令、命令替换
+RULE_BREAK_RE = re.compile(r"[()*\x00-\x08\x0a-\x1f\x7f]")  # 会把 command(…) / Bash(…:*) 规则弄坏的括号、通配符、换行等
 
 
 def log(entry):
@@ -88,13 +106,74 @@ def guard_depth():
         die("你本身就是被 cross-ai 调用的一方，不能再转调别家。直接自己回答。")
 
 
+# ---------------------------------------------------------------- --allow-cmd
+
+def _write_capable(prefix):
+    """只读模式下这个命令开头为什么不能放行；能放行返回 None。"""
+    if SHELL_META_RE.search(prefix):
+        return T("含有 > ; & | ` 或 $(，重定向、串联命令都不放行", "it contains > ; & | ` or $(; redirection and chained commands are not allowed")
+    try:
+        words = shlex.split(prefix)
+    except ValueError:
+        return T("引号没配对", "its quotes are unbalanced")
+    if not words:
+        return T("是空的", "it is empty")
+    words[0] = re.split(r"[\\/]", words[0])[-1]
+    if words[0] == "git" and len(words) > 1 and words[1].startswith("-"):
+        return T("git 后面要先写子命令（比如 git log），以选项开头的话后面接什么子命令都放行了",
+                 "put the git subcommand first (e.g. git log); a prefix ending in options would allow any subcommand")
+    for bad in WRITE_CMDS:
+        bw = bad.split()
+        n = min(len(words), len(bw))
+        if words[:n] == bw[:n]:
+            return T(f"放行它就等于放行「{bad}」这类会改文件或能跑任意命令的写法",
+                     f"allowing it would also allow `{bad}`, which can change files or run arbitrary commands")
+    return None
+
+
+def allowed_commands(cli, write):
+    """config.json 的 allow_commands 加上命令行的 --allow-cmd（去重、合并空白）。
+    只读模式下拒绝明显会改文件的开头；任何模式都拒绝会弄坏放行规则的写法（括号、通配符、换行）。"""
+    cfg = xc.load_config().get("allow_commands")
+    from_cfg = [cfg] if isinstance(cfg, str) else [x for x in cfg if isinstance(x, str)] if isinstance(cfg, list) else []
+    out = []
+    for raw, source in [(x, "config") for x in from_cfg] + [(x, "cli") for x in cli or []]:
+        where = T("（来自 config.json 的 allow_commands）", " (from allow_commands in config.json)") if source == "config" else ""
+        if RULE_BREAK_RE.search(raw or ""):
+            die(T(f"不能放行「{raw}」{where}：不能含括号、* 通配符或换行（放行规则写成 command(…) / Bash(…:*)，这些字符会把规则弄坏）。",
+                  f"Cannot allow \"{raw}\"{where}: no parentheses, * wildcards or line breaks (they break the command(…) / Bash(…:*) rules)."))
+        prefix = " ".join(str(raw).split())
+        if not prefix:
+            die(T(f"--allow-cmd 是空的{where}。", f"--allow-cmd is empty{where}."))
+        why = None if write else _write_capable(prefix)
+        if why:
+            die(T(f"只读模式下不能放行「{prefix}」{where}：{why}。--allow-cmd 只匹配命令的开头；"
+                  "要让对方改文件，用 ask --write。",
+                  f"Cannot allow \"{prefix}\" in read-only mode{where}: {why}. --allow-cmd matches the start of the "
+                  "command only; to let the other app change files, use ask --write."))
+        if prefix not in out:
+            out.append(prefix)
+    return out
+
+
+def codex_allow_note(cli, targets):
+    if cli and set(targets) == {"codex"}:
+        note(T("--allow-cmd 对 Codex 不起作用：它的只读沙箱本来就能跑只读命令。",
+               "--allow-cmd has no effect on Codex: its read-only sandbox already runs read-only commands."))
+
+
+def _cmd_list(allow):
+    return T("、", ", ").join(f"`{a}`" for a in allow)
+
+
 # ---------------------------------------------------------------- 三家的调用
 
 class Opts:
     def __init__(self, cwd, write=False, model=None, effort=None, timeout=900, extra_dirs=(),
-                 keep=False, resume=None, schema=None):
+                 keep=False, resume=None, schema=None, allow=()):
         self.cwd, self.write, self.model, self.effort, self.timeout = cwd, write, model, effort, timeout
         self.extra_dirs, self.keep, self.resume, self.schema = list(extra_dirs), keep, resume, schema
+        self.allow = list(allow)  # 放行的命令开头（--allow-cmd + config allow_commands），已检查过
 
 
 def _result(target, ok, answer="", model=None, tokens=None, session=None, error="", incomplete=""):
@@ -152,7 +231,21 @@ def run_claude(prompt, o):
         cmd += ["--resume", o.resume]
     elif not o.keep:
         cmd.append("--no-session-persistence")
-    cmd += ["--permission-mode", "acceptEdits"] if o.write else ["--tools", "Read,Grep,Glob"]
+    if o.write:
+        cmd += ["--permission-mode", "acceptEdits"]
+    elif not o.allow:
+        cmd += ["--tools", "Read,Grep,Glob"]
+    else:
+        # 放行了命令：工具里加上 Bash，但只预先批准读文件和这几个开头的命令；dontAsk = 没批准的直接拒绝，
+        # 也压过用户设置里的默认模式（比如 bypassPermissions）
+        cmd += ["--tools", "Read,Grep,Glob,Bash", "--permission-mode", "dontAsk"]
+        cmd += [x for t in ("Read", "Grep", "Glob") for x in ("--allowedTools", t)]
+    for a in o.allow:
+        cmd += ["--allowedTools", f"Bash({a}:*)"]
+    if o.allow:
+        prompt = T(f"{MARK}（这次只能用 Bash 工具运行以这些开头的命令：{_cmd_list(o.allow)}；别的命令会被拒绝。）\n",
+                   f"{MARK} (In this call you may only use the Bash tool for commands starting with: {_cmd_list(o.allow)}; "
+                   "anything else will be refused.)\n") + prompt
     for d in o.extra_dirs:
         cmd += ["--add-dir", d]
     if o.model:
@@ -194,11 +287,30 @@ def run_agy(prompt, o):
         cmd += ["--model", o.model]
     if o.effort:
         cmd += ["--effort", o.effort]
-    if not o.write:
+    if o.allow:
+        # 只在这一次生效、不存盘的设置：permissions.allow 里的 command(开头) 规则放行这几个命令。
+        # 键是复数 permissions（官方文档如此；agy 1.5.22 对单数 permission 报 unknown setting 并退出）。
+        # 按词比开头、管道和 && ; 串起来的每一段分别比（POSIX shell）；Windows 的 shell 上要整行一致。
+        rules = {"permissions": {"allow": [f"command({a})" for a in o.allow]}}
+        cmd += ["--settings", json.dumps(rules, ensure_ascii=False, separators=(",", ":"))]
+    # 以 MARK 开头：同步脚本靠第一行认出「这是 cross-ai 调过来的，不是用户亲自聊的」
+    if not o.write and not o.allow:
         # --print 下一切终端命令都会被自动拒绝，它一试就可能交回空答案；先说清楚
-        # 以 MARK 开头：同步脚本靠第一行认出「这是 cross-ai 调过来的，不是用户亲自聊的」
-        prompt = (f"{MARK}（给 Antigravity：这次调用不能运行任何终端命令，试了会被拒绝。只用读文件、搜索文件的工具；"
-                  "需要的材料要么已经贴在下面，要么给了文件路径。）\n" + prompt)
+        prompt = T(f"{MARK}（给 Antigravity：这次调用不能运行任何终端命令，试了会被拒绝。只用读文件、搜索文件的工具；"
+                   "需要的材料要么已经贴在下面，要么给了文件路径。）\n",
+                   f"{MARK} (For Antigravity: this call cannot run any terminal commands; they will be refused. Use only "
+                   "the file read and search tools; the material you need is either pasted below or given as file paths.)\n") + prompt
+    elif not o.write:
+        prompt = T(f"{MARK}（给 Antigravity：这次调用只能运行以这些开头的终端命令：{_cmd_list(o.allow)}；别的命令会被拒绝。"
+                   "其余只用读文件、搜索文件的工具；需要的材料要么已经贴在下面，要么给了文件路径。）\n",
+                   f"{MARK} (For Antigravity: in this call you may only run terminal commands starting with "
+                   f"{_cmd_list(o.allow)}; anything else will be refused. Otherwise use only the file read and search "
+                   "tools; the material you need is either pasted below or given as file paths.)\n") + prompt
+    elif o.allow:
+        prompt = T(f"{MARK}（给 Antigravity：这次除了改文件，只能运行以这些开头的终端命令：{_cmd_list(o.allow)}；"
+                   "别的命令会被拒绝。）\n",
+                   f"{MARK} (For Antigravity: besides editing files, you may only run terminal commands starting with "
+                   f"{_cmd_list(o.allow)}; anything else will be refused.)\n") + prompt
     with tempfile.TemporaryDirectory(prefix="cross-ai-agy-") as td:
         if len(prompt.encode("utf-8")) > AGY_ARG_LIMIT:
             # 问题只能放在一个命令行参数里，太长会超过系统限制（Linux 单个参数 128 KB）：存成文件让它自己读
@@ -231,12 +343,28 @@ def run_agy(prompt, o):
 RUNNERS = {"codex": run_codex, "claude": run_claude, "agy": run_agy}
 
 
+def announce_costs(targets, prompt, opts_for):
+    """调用之前在 stderr 说一句每家大概花多少 token（xai_common.estimate_cost），返回 {target: 估算}。"""
+    est, chars = {}, len(prompt)
+    for t in targets:
+        o = opts_for(t)
+        est[t] = n = xc.estimate_cost(t, chars)
+        model = T(f"模型 {o.model}", f"model {o.model}") if o.model else T("默认模型", "default model")
+        more = T("，另加接着问的那段对话", " plus the resumed conversation") if o.resume else ""
+        note(T(f"预计花费：{NAMES[t]} 约 {n:,} tokens（启动约 {xc.COST_BASE[t]:,} + 问题 {chars:,} 字 ÷ 3{more}）· {model}",
+               f"Estimated cost: {NAMES[t]} ~{n:,} tokens (start-up ~{xc.COST_BASE[t]:,} + {chars:,} prompt chars / 3{more}) · {model}"))
+    return est
+
+
 def run_many(targets, prompt, opts_for):
-    """几家同时跑，同一份输入。返回结果列表（顺序同 targets）。"""
+    """几家同时跑，同一份输入。调用前先说花费。返回结果列表（顺序同 targets）。"""
+    est = announce_costs(targets, prompt, opts_for)
+
     def one(t):
         t0 = time.time()
         r = RUNNERS[t](prompt, opts_for(t))
         r["seconds"] = round(time.time() - t0, 1)
+        r["est_tokens"] = est[t]
         return r
     if len(targets) == 1:
         return [one(targets[0])]
@@ -252,10 +380,12 @@ def footer(r):
 
 
 def log_call(kind, host, r, cwd, prompt_chars, opts):
+    """一次调用记一行：估算的 token（est_tokens）和对方报的实际用量（tokens）放在一起，方便对照。"""
     log({"ts": now_iso(), "kind": kind, "from": host, "to": r["target"], "model": r.get("model"),
          "effort": opts.effort, "write": opts.write, "cwd": cwd, "prompt_chars": prompt_chars,
          "seconds": r.get("seconds"), "ok": r["ok"], "incomplete": r.get("incomplete") or None,
-         "tokens": r.get("tokens"), "session": r.get("session")})
+         "est_tokens": r.get("est_tokens"), "tokens": xc.as_int(r.get("tokens")), "allow_cmds": opts.allow or None,
+         "session": r.get("session")})
 
 
 # ---------------------------------------------------------------- ask
@@ -309,6 +439,8 @@ def cmd_ask(args):
     if not text.strip():
         die("问题是空的。")
     cwd = resolve_cwd(args.cwd)
+    allow = allowed_commands(args.allow_cmd, args.write)  # 在放到后台之前就检查，错了马上说
+    codex_allow_note(args.allow_cmd, targets)
     if args.background:
         return start_job("ask", targets, cwd, text)
     text, redacted = scrub(text)
@@ -321,10 +453,14 @@ def cmd_ask(args):
         prompt = "\n".join(parts) + "\n"
     if redacted:
         note(f"发现 {redacted} 处疑似密钥，已换成 [已隐去] 再发出（对方自己读工作目录里的文件时仍看得到原文）。")
-    opts = Opts(cwd, args.write, args.model, args.effort, args.timeout, extra_dirs, args.keep, args.resume)
-    results = run_many(targets, prompt, lambda t: opts)
+
+    def opts_for(t):  # 没给 --model 就用 config.json 里 default_models 给这一家配的
+        return Opts(cwd, args.write, args.model or xc.default_model(t), args.effort, args.timeout, extra_dirs,
+                    args.keep, args.resume, allow=allow)
+
+    results = run_many(targets, prompt, opts_for)
     for r in results:
-        log_call("ask", host, r, cwd, len(prompt), opts)
+        log_call("ask", host, r, cwd, len(prompt), opts_for(r["target"]))
     single = len(results) == 1
     out_text = []
     for r in results:
@@ -580,6 +716,8 @@ def cmd_review(args):
     host = args.frm or detect_host()
     targets = parse_targets(args.to, host)
     cwd = resolve_cwd(args.cwd)
+    allow = allowed_commands(args.allow_cmd, False)  # 审查总是只读
+    codex_allow_note(args.allow_cmd, targets)
     if args.background:
         return start_job("review", targets, cwd, None)
     info = collect_review_input(cwd, args.scope, args.base, args.commit)
@@ -592,15 +730,16 @@ def cmd_review(args):
         prompt = review_prompt(info, host, args.focus, args.adversarial, patch_file, inline)
 
         def opts_for(t):
-            return Opts(info["root"], False, args.model, args.effort, args.timeout,
-                        [] if inline else [td], schema=REVIEW_SCHEMA if (t == "codex" and REVIEW_SCHEMA.exists()) else None)
+            return Opts(info["root"], False, args.model or xc.default_model(t), args.effort, args.timeout,
+                        [] if inline else [td], schema=REVIEW_SCHEMA if (t == "codex" and REVIEW_SCHEMA.exists()) else None,
+                        allow=allow)
         results = run_many(targets, prompt, opts_for)
     for r in results:
         r["review"] = parse_review(r["answer"]) if r["ok"] else None
         log_call("review", host, r, info["root"], len(prompt), opts_for(r["target"]))
     if args.json:
         print(json.dumps({"scope": info["desc"], "root": info["root"], "reviewers": [
-            {k: r.get(k) for k in ("target", "model", "seconds", "tokens", "ok", "incomplete", "error", "review")}
+            {k: r.get(k) for k in ("target", "model", "seconds", "est_tokens", "tokens", "ok", "incomplete", "error", "review")}
             | ({"raw": r["answer"]} if r["ok"] and not r.get("review") else {}) for r in results]},
             ensure_ascii=False, indent=1))
     else:
@@ -627,9 +766,10 @@ def start_job(kind, targets, cwd, prompt_text):
     spec = {"id": jid, "kind": kind, "targets": targets, "cwd": cwd, "argv": argv, "stdin": str(stdin_file) if stdin_file else None,
             "status": "running", "created": now_iso()}
     (JOBS / f"{jid}.json").write_text(json.dumps(spec, ensure_ascii=False, indent=1), encoding="utf-8")
+    # 和当前终端脱开、自成一组（macOS / Linux：新会话；Windows：新进程组、不弹窗口），取消时整组停掉
     subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_job", jid], cwd=cwd,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True)
+                     **xc.detached_popen_kwargs())
     prune_jobs()
     print(f"已在后台开始：{jid}（{kind} → {'、'.join(NAMES[t] for t in targets)}）")
     print(f"看进度：cross-ai status {jid}    拿结果：cross-ai result {jid}    取消：cross-ai cancel {jid}")
@@ -638,10 +778,12 @@ def start_job(kind, targets, cwd, prompt_text):
 def _job_worker(jid):
     spec_path = JOBS / f"{jid}.json"
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    spec.update(pid=os.getpid(), pgid=os.getpgid(0))
+    spec.update(pid=os.getpid(), pgid=xc.process_group())  # Windows 没有进程组号：None，取消时按 pid 停整棵树
     spec_path.write_text(json.dumps(spec, ensure_ascii=False, indent=1), encoding="utf-8")
-    stdin = open(spec["stdin"], encoding="utf-8") if spec.get("stdin") else subprocess.DEVNULL
-    with open(JOBS / f"{jid}.out", "w", encoding="utf-8") as out, open(JOBS / f"{jid}.err", "w", encoding="utf-8") as err:
+    with contextlib.ExitStack() as stack:
+        stdin = stack.enter_context(open(spec["stdin"], encoding="utf-8")) if spec.get("stdin") else subprocess.DEVNULL
+        out = stack.enter_context(open(JOBS / f"{jid}.out", "w", encoding="utf-8"))
+        err = stack.enter_context(open(JOBS / f"{jid}.err", "w", encoding="utf-8"))
         p = subprocess.run([sys.executable, str(Path(__file__).resolve())] + spec["argv"], cwd=spec["cwd"],
                            stdin=stdin, stdout=out, stderr=err)
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
@@ -666,11 +808,7 @@ def _alive(spec):
         except (KeyError, ValueError):
             return False
         return age < 15
-    try:
-        os.kill(spec["pid"], 0)
-        return True
-    except OSError:
-        return False
+    return xc.pid_alive(spec["pid"])  # 不用 os.kill(pid, 0)：Windows 上它会直接把进程结束掉
 
 
 def _status_line(spec):
@@ -728,7 +866,7 @@ def cmd_cancel(args):
         print(f"{spec['id']} 已经不在跑了（{spec['status']}）。")
         return
     try:
-        os.killpg(spec["pgid"], signal.SIGTERM)
+        xc.kill_tree(spec["pid"], spec.get("pgid"))  # macOS / Linux：整组 SIGTERM；Windows：taskkill /T /F
     except (KeyError, OSError) as e:
         die(f"停不下来：{e}")
     spec.update(status="cancelled", finished=now_iso())
@@ -836,10 +974,23 @@ def main():
         p.add_argument("--to", required=True, help="交给谁：codex、claude、agy；逗号分隔可以同时问几家")
         p.add_argument("--from", dest="frm", choices=["claude", "codex", "agy"], help="你自己是谁（不写就自动判断）")
         p.add_argument("--cwd", help="对方的工作目录（默认当前目录）")
-        p.add_argument("--model", help="对方用的模型（不写用对方默认）")
+        p.add_argument("--model", help=T("对方用的模型（不写就用 config.json 里 default_models 给这一家配的，再没有就用对方默认）",
+                                         "Model for the other app (default: default_models in config.json, else the app's own default)"))
         p.add_argument("--effort", help="思考强度，如 low / medium / high")
         p.add_argument("--timeout", type=int, default=900, help="每家最长等待秒数（默认 900）")
         p.add_argument("--background", action="store_true", help="放到后台跑，马上返回任务编号")
+        p.add_argument("--allow-cmd", action="append", metavar=T("命令开头", "PREFIX"), help=T(
+            "允许对方运行以这段开头的命令（可重复；也可以写在 config.json 的 allow_commands 里），比如 \"git log\"。"
+            "只匹配命令的开头：\"git log\" 放行 git log --oneline。Antigravity 用 --settings 的 permissions.allow "
+            "（command(git log)）放行，Claude 用 --allowedTools \"Bash(git log:*)\"；Codex 的只读沙箱本来就能跑只读命令，"
+            "这个选项对它不起作用。只读模式下拒绝 rm、mv、cp、sed、find、tee、git push / commit / reset / checkout / clean、"
+            "解释器、含 > 的这类会改文件的开头",
+            "Let the other app run commands starting with PREFIX (repeatable; also config allow_commands), e.g. "
+            "\"git log\". Matches the start of the command only: \"git log\" allows git log --oneline. Antigravity gets "
+            "--settings permissions.allow (command(git log)), Claude gets --allowedTools \"Bash(git log:*)\"; no effect "
+            "on Codex, whose read-only sandbox already runs read-only commands. In read-only mode, prefixes that can "
+            "change files are refused: rm, mv, cp, sed, find, tee, git push/commit/reset/checkout/clean, interpreters, "
+            "anything containing >"))
 
     a = sub.add_parser("ask", help="把问题或任务交给另一家（或几家）")
     common(a)

@@ -107,6 +107,92 @@ class CommonTest(unittest.TestCase):
         self.assertEqual(json.loads((self.dir / "data" / "calls.jsonl").read_text()), {"kind": "t"})
 
 
+class RelayHelpersTest(unittest.TestCase):
+    """xai_common 里给 ask / review / transfer 用的：shell_path、花费估算、默认模型、后台进程（含 Windows 分支）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.env = mock.patch.dict(os.environ, {"HOME": str(self.dir), "CROSS_AI_HOME": str(self.dir / "data")})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def test_shell_path_never_puts_tilde_inside_quotes(self):
+        h = str(self.dir)
+        self.assertEqual(xc.shell_path(f"{h}/proj/sub"), "~/proj/sub")
+        self.assertEqual(xc.shell_path(h), "~")
+        self.assertEqual(xc.shell_path(f"{h}/agy proj"), '"$HOME/agy proj"')
+        self.assertEqual(xc.shell_path(f"{h}/a$b"), xc.shlex.quote(f"{h}/a$b"))  # $ 在双引号里会展开：整个单引号
+        self.assertEqual(xc.shell_path(f"{h}/it's"), '"$HOME/it\'s"')
+        self.assertEqual(xc.shell_path("/opt/x y"), "'/opt/x y'")
+        self.assertEqual(xc.shell_path(f"{h}x/proj"), f"{h}x/proj")  # 只是开头一样，不是家目录下
+        for p in (f"{h}/agy proj", f"{h}/it's", f"{h}/a$b", f"{h}/proj"):
+            self.assertNotRegex(xc.shell_path(p), r"['\"]~")
+
+    @unittest.skipIf(os.name == "nt", "要 POSIX sh")
+    def test_shell_path_hints_really_cd_there(self):
+        import subprocess
+        for name in ("proj", "agy proj", "it's here", "a$b", "x!y"):
+            d = self.dir / name
+            d.mkdir()
+            out = subprocess.run(["/bin/sh", "-c", f"cd {xc.shell_path(d)} && pwd -P"], capture_output=True, text=True,
+                                 env={"HOME": str(self.dir), "PATH": "/usr/bin:/bin"}).stdout.strip()
+            self.assertEqual(out, os.path.realpath(d), name)
+
+    def test_estimate_and_default_models(self):
+        self.assertEqual(xc.estimate_cost("agy", 3000), 31_000)
+        self.assertEqual(xc.estimate_cost("claude", 1), 50_001)
+        self.assertEqual(xc.estimate_cost("codex", 0), 15_000)
+        self.assertIsNone(xc.default_model("agy"))
+        xc.write_json(xc.config_path(), {"default_models": {"Gemini": "g-1", "claude": " c-1 ", "codex": 3}})
+        self.assertEqual(xc.default_model("agy"), "g-1")
+        self.assertEqual(xc.default_model("claude"), "c-1")
+        self.assertIsNone(xc.default_model("codex"))  # 不是字符串：不算
+        xc.write_json(xc.config_path(), {"default_models": ["x"]})
+        self.assertIsNone(xc.default_model("agy"))
+        self.assertEqual([xc.as_int(v) for v in ("1,234", 42, "", None, "x")], [1234, 42, None, None, None])
+
+    def test_posix_process_helpers(self):
+        if os.name == "nt":
+            self.skipTest("POSIX")
+        self.assertEqual(xc.detached_popen_kwargs(), {"start_new_session": True})
+        self.assertEqual(xc.process_group(), os.getpgid(0))
+        self.assertTrue(xc.pid_alive(os.getpid()))
+        self.assertFalse(xc.pid_alive(None))
+        self.assertFalse(xc.pid_alive(0))
+        with mock.patch.object(xc.os, "killpg") as killpg, mock.patch.object(xc.os, "kill") as kill:
+            xc.kill_tree(123, 456)
+            killpg.assert_called_once_with(456, xc.signal.SIGTERM)
+            xc.kill_tree(123, os.getpgid(0))  # 自己所在的组：只停那个进程
+            kill.assert_called_once_with(123, xc.signal.SIGTERM)
+
+    def test_windows_process_helpers_never_use_posix_calls(self):
+        def boom(*a, **k):
+            raise AssertionError("Windows 上不该调用 POSIX 的进程函数")
+        ran = []
+
+        def fake_run(cmd, stdin_text, env, cwd, timeout):
+            ran.append(cmd)
+            return mock.Mock(returncode=0, stdout="SUCCESS", stderr="")
+        with mock.patch.object(xc, "IS_WINDOWS", True), mock.patch.object(xc.os, "kill", boom), \
+                mock.patch.object(xc.os, "killpg", boom, create=True), mock.patch.object(xc.os, "getpgid", boom, create=True), \
+                mock.patch.object(xc, "run", fake_run):
+            kw = xc.detached_popen_kwargs()
+            self.assertNotIn("start_new_session", kw)
+            self.assertTrue(kw["creationflags"] & xc.CREATE_NEW_PROCESS_GROUP)
+            self.assertIsNone(xc.process_group())
+            self.assertFalse(xc.pid_alive(12345))  # 这里没有 ctypes.windll：当它不在，不崩
+            xc.kill_tree(4321, None)
+            self.assertEqual(ran, [["taskkill", "/T", "/F", "/PID", "4321"]])
+        with mock.patch.object(xc, "IS_WINDOWS", True), \
+                mock.patch.object(xc, "run", lambda *a: mock.Mock(returncode=128, stdout="", stderr="not found")):
+            with self.assertRaises(OSError):
+                xc.kill_tree(1)
+
+
 class ExtensionLoadingTest(unittest.TestCase):
     """cross_ai.load_extensions：模块在就加载、同名命令被替换、坏模块不拖累别的命令。"""
 
