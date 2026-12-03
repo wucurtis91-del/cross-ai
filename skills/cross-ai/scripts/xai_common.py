@@ -497,9 +497,12 @@ def locked(path, wait=0.0):
             ok = True
             break
         except FileExistsError:
+            owner = _lock_owner(lock)
             if _stale(lock):
+                # 删之前再看一眼：判断完之后别人可能已经接手、写进了自己的进程号，那就不能删
                 with contextlib.suppress(OSError):
-                    lock.unlink()
+                    if _lock_owner(lock) == owner:
+                        lock.unlink()
                 continue
             if time.monotonic() >= deadline:
                 break

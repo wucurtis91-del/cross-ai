@@ -255,6 +255,75 @@ class TranscriptsTest(unittest.TestCase):
         e = fx.jl(self.home / ".gemini/antigravity/brain/conv-empty/.system_generated/logs/transcript.jsonl", [])
         self.assertEqual(xt.parse_session("agy", str(e))["turns"], [])
 
+    # ---------------------------------------------------------------- 审查后补的回归测试
+    def test_agy_prefers_the_untruncated_transcript(self):
+        """C2：transcript.jsonl 把长正文截成头尾各约 2 KB；有 transcript_full.jsonl 时读它，长消息不丢中间。"""
+        logs = self.home / ".gemini/antigravity/brain/conv-long/.system_generated/logs"
+        middle = "中间的细节 " * 1500
+        ask, reply = "开头的问题 " + middle + " 结尾的问题", "开头的回答 " + middle + " 结尾的回答"
+        cut = lambda s: s[:700] + f"\n<truncated {len(s.encode()) - 4096} bytes>\n" + s[-700:]
+        rows = lambda a, r, extra: [
+            dict({"source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "2026-12-04T16:00:00Z", "content": f"<USER_REQUEST>{a}</USER_REQUEST>"}, **extra),
+            dict({"source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": "2026-12-04T16:00:05Z", "content": r}, **extra)]
+        short = fx.jl(logs / "transcript.jsonl", rows(cut(ask), cut(reply), {"truncated_fields": ["content"]}))
+        fx.jl(logs / "transcript_full.jsonl", rows(ask, reply, {}))
+        self.assertEqual([s["id"] for s in xt.list_sessions("agy")].count("conv-long"), 1)
+        for ref in ("conv-long", str(short)):
+            s = xt.parse_session("agy", ref)
+            text = "\n".join(t["text"] for t in s["turns"])
+            self.assertNotIn("<truncated", text)
+            self.assertIn(middle.strip(), text)
+            self.assertIn("结尾的回答", text)
+
+    def test_codex_lines_split_only_on_newline(self):
+        """C5：Codex 写 JSON 时不转义 U+2028 / U+2029 / U+0085，这些字符不能当成换行把一条记录切成两半。"""
+        p = fx.jl(self.home / ".codex/sessions/2026/12/05/rollout-2026-12-05T10-00-00-11111111-ffff-7000-8000-000000000001.jsonl", [
+            {"type": "session_meta", "timestamp": "2026-12-05T10:00:00Z", "payload": {"cwd": "/work/u"}},
+            {"type": "event_msg", "timestamp": "2026-12-05T10:00:01Z", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": "first question"}]}}},
+            {"type": "event_msg", "timestamp": "2026-12-05T10:00:02Z", "payload": {"type": "item_completed", "item": {"type": "AgentMessage", "content": [{"type": "Text", "text": "first answer"}]}}},
+            {"type": "event_msg", "timestamp": "2026-12-05T10:00:03Z", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": "pasted from PDF: second line third"}]}}},
+            {"type": "event_msg", "timestamp": "2026-12-05T10:00:04Z", "payload": {"type": "item_completed", "item": {"type": "AgentMessage", "content": [{"type": "Text", "text": "second\u0085answer"}]}}},
+        ])
+        s = xt.parse_session("codex", str(p))
+        self.assertEqual([t["role"] for t in s["turns"]], ["user", "assistant", "user", "assistant"])
+        self.assertIn("second line", s["turns"][2]["text"])
+        self.assertIn("answer", s["turns"][3]["text"])
+
+    def test_titles_are_redacted(self):
+        """S1：各家元数据里的标题（常常就是第一句话）和正文一样隐去密钥。"""
+        token = "ghp_" + "T" * 36
+        con = sqlite3.connect(str(self.home / ".codex/state_5.sqlite"))
+        con.execute("UPDATE threads SET title = ? WHERE id = ?", (f"push with {token} now", fx.CODEX_RICH))
+        con.commit()
+        con.close()
+        con = sqlite3.connect(str(self.home / ".gemini/antigravity/conversation_summaries.db"))
+        con.execute("UPDATE conversation_summaries SET title = ? WHERE conversation_id = 'conv-rich'", (f"agy {token}",))
+        con.commit()
+        con.close()
+        with (self.home / ".claude/projects/-work-demo/c3-rich.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "custom-title", "customTitle": f"claude {token}"}) + "\n")
+        desk = next(self.home.glob("Library/Application Support/Claude/claude-code-sessions/*/*/local_1.json"))
+        desk.write_text(json.dumps({"cliSessionId": "c3-rich", "title": f"desktop {token}", "cwd": "/work/demo-desktop"}), encoding="utf-8")
+        for kind, ref in (("codex", fx.CODEX_RICH), ("agy", "conv-rich"), ("claude", "c3-rich")):
+            listed = next(s for s in xt.list_sessions(kind) if s["id"] == ref)
+            self.assertNotIn("ghp_", listed["title"])
+            title = xt.parse_session(kind, ref)["title"]
+            self.assertNotIn("ghp_", title)
+            self.assertIn("[已隐去]", title)
+
+    def test_tool_summaries_are_redacted_before_they_are_cut(self):
+        """S8：工具说明先隐去密钥再截短；截掉一半的令牌（短于正则的最小长度）不会漏出去。"""
+        token = "ghp_" + "Q" * 36
+        cmd = ("cd /work/project && curl -sS -H 'Accept: application/vnd.github+json' -H 'Authorization: Bearer "
+               + token + "' https://api.github.com/user")
+        tools_ = [xt._codex_item_tool({"type": "CommandExecution", "command": ["/bin/zsh", "-lc", cmd]}),
+                  xt._claude_tool({"type": "tool_use", "name": "Bash", "input": {"command": cmd, "description": "x" * 100 + " " + token}}),
+                  xt._agy_tool({"name": "run_command", "args": {"CommandLine": fx.q(cmd)}})]
+        for t in tools_:
+            self.assertNotIn("ghp_", t["summary"])
+            self.assertNotIn("ghp_", t["summary_en"])
+            self.assertNotIn("ghp_", t["command"] or "")
+
     def test_todos_normalisation(self):
         self.assertIsNone(xt.todos_from("not a list"))
         self.assertEqual(xt.todos_from(["a", {"text": "b", "completed": True}, {"title": "c", "status": "Running"}, {"x": 1}, 3]),

@@ -238,7 +238,7 @@ Antigravity 的 IDE 版和命令行版（`agy`）两边的对话都读。定时�
 | Codex | `$CODEX_HOME/hooks.json` | `UserPromptSubmit`、`Stop`（要在 `/hooks` 里信任一次） | 15 秒 |
 | Antigravity | `~/.gemini/config/hooks.json`（`cross-ai-sync` 组） | `PreInvocation`、`Stop` | 10 秒 |
 
-每次触发先增量同步。发消息时（Stop 只同步），附上另外两家在「这段对话上次附过之后」的新动态：最多 3 段对话（配置项 `inject_max_items`），其中前两段用交接卡（合计不超过 2500 字），其余的用几行摘要（标题、最后一句、完整记录在哪）；外加那两家新记下的记忆（最多 3 条，每条一句话）。一段对话第一次触发时往回看 30 分钟。Antigravity 同一轮里重复触发不重复附。被 cross-ai 调起的子进程里（`CROSS_AI_DEPTH` ≥ 1）什么都不做。钩子出错只记日志，不会让那家报错。
+每次触发先增量同步，最多约 2 秒：超过 8 MB 的记录和 `.zst` 压缩记录不在钩子里读，交给后台的 `ai_sync.py once`，下一次触发时附上（所以几百 MB 的长对话也不会拖慢钩子）。发消息时（Stop 只同步），附上另外两家在「这段对话上次附过之后」的新动态（按每段对话已经附过的版本算，同步慢了一步的动态下一次照样附上）：最多 3 段对话（配置项 `inject_max_items`），其中前两段用交接卡（合计不超过 2500 字），其余的用几行摘要（标题、最后一句、完整记录在哪）；外加那两家新记下的记忆（最多 3 条，每条一句话）。一段对话第一次触发时往回看 30 分钟。Antigravity 同一轮里重复触发不重复附（同一轮按 `lastUserInput` 认，只记哈希；`Stop` 之后算新的一轮）。被 cross-ai 调起的子进程里（`CROSS_AI_DEPTH` ≥ 1）什么都不做。钩子出错（包括配置写错类型）只记日志，照样输出那家要的空结果，不会让那家报错。
 
 另外两句可能附上的：某家记录读不出来的 ⚠ 提示（每家每天一次）；你这家最紧的额度窗口只剩配置项 `quota_warn_percent`（默认 15）% 或更少时的额度提醒（带重置时间、另外两家剩多少、建议 `cross-ai transfer --to <最宽裕的一家>`；同一窗口重置前只提醒一次；Antigravity 只看配置项 `agy_quota_group` 那组模型，默认 Gemini）。额度提醒只读缓存，不起进程；`watch` 每 10 分钟刷新一次缓存。
 
@@ -272,10 +272,10 @@ Antigravity 的 IDE 版和命令行版（`agy`）两边的对话都读。定时�
 | `agy_quota_group` | `"Gemini"` | 额度提醒看 Antigravity 哪组模型（组名包含它就算；`""` 或 `null` 表示全部） |
 | `statusline_chain`、`statusline_prev` | — | `statusline install` 自己写的：原来的状态栏命令和设置，`uninstall` 用来恢复 |
 | `mcp_ignore` | — | `mcp status` / `sync` 不管的服务器名（列表或逗号分隔） |
-| `scheduled_title_prefixes` | — | 标题以这些开头的对话算自动任务 |
+| `scheduled_title_prefixes` | — | 标题以这些开头的对话算自动任务（一个字符串或字符串列表） |
 | `memory_globs` | 见上 | `{"claude": [glob…], "codex": […], "agy": […]}`：支持 `~`、`$VAR`、`**`，`!` 开头的是排除（不带 `/` 的只比文件名）；写了哪家就盖过哪家的默认 |
 | `digest` | — | `{"claude": 路径, "agy": 路径}`：摘要文件写到哪（`install --digest` 会设默认值） |
-| `inject_max_items` | `3` | 钩子每次最多附几段别家的对话 |
+| `inject_max_items` | `3` | 钩子每次最多附几段别家的对话（0–20；0 表示不附对话，只附新增的记忆和提醒） |
 
 环境变量：`CROSS_AI_HOME`（数据目录，默认 `~/.cross-ai`）、`CROSS_AI_LANG`（`en` / `zh`）、`CODEX_HOME`（默认 `~/.codex`）、`CROSS_AI_CODEXBAR`（CodexBar 命令行装在别处时）、`CROSS_AI_DEPTH`（cross-ai 自己设给子进程，≥ 1 时不能再转调）。
 
