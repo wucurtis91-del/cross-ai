@@ -4,22 +4,40 @@
 把三家存在本机的对话记录增量导出成 Markdown（$CROSS_AI_HOME/chats/，默认 ~/.cross-ai/chats/），
 维护一份三家合并的「最近在聊什么」（chats/RECENT.md）和每段对话的交接卡（chats/cards/，
 三家各自最新的一张汇总在 chats/HANDOFF.md），并通过各家官方钩子（hooks），
-在你切到另一家、发出第一句话时，把另外两家的新动态（交接卡）当作背景附上。
+在你切到另一家、发出第一句话时，把另外两家的新动态（交接卡、新增的记忆）当作背景附上。
 哪一家的记录突然读不出来（多半是那家升级改了格式），RECENT.md 顶上和 status 里会有 ⚠ 提示。
+可选的摘要文件（配置 digest）放进 Claude Code / Antigravity 每次都会读的规则目录，不靠钩子也能看到另外两家的近况。
 
     ai_sync.py once                         增量同步一次
     ai_sync.py watch                        常驻，每 3 秒同步一次（可选；钩子本身也会同步）
     ai_sync.py hook claude|codex|agy EVENT  给各家钩子调用（EVENT：prompt / pre / stop）
-    ai_sync.py install [--daemon]           注册三家的钩子（先备份原文件）；--daemon 在 macOS 上另装常驻任务
-    ai_sync.py uninstall                    去掉 install 加的东西
+    ai_sync.py install [--daemon] [--digest] [--home PATH] [--python PATH]
+                                            注册三家的钩子（先备份原文件）；--daemon 另装常驻任务
+                                            （macOS LaunchAgent；Linux 写 systemd 用户单元，启用命令打印出来由你运行）；
+                                            --digest 打开摘要文件；--home 数据目录（写进钩子命令和常驻任务）；
+                                            --python 钩子和常驻任务用哪个 Python
+    ai_sync.py uninstall [--home PATH]      去掉 install 加的东西（包括它写的摘要文件）
     ai_sync.py status                       看各家导出了多少、钩子装了没
+
+给包装脚本用的库函数（import ai_sync）：hook_context(host, event, payload) 返回钩子要附上的文字（不打印）。
+
+配置（$CROSS_AI_HOME/config.json）里和同步有关的键：
+    memory_globs   各家记忆文件在哪：{"claude": [glob, …], "codex": […], "agy": […]}，支持 ~、$VAR、**，
+                   以 ! 开头的是排除（不带 / 的只比文件名）。没写的那家用默认：Claude
+                   ~/.claude/projects/*/memory/*.md（不含索引 MEMORY.md）；Codex $CODEX_HOME/memories/**/*.md
+                   （那个目录存在时；不含 raw_memories.md）；Antigravity 没有默认。
+    digest         {"claude": 路径, "agy": 路径}：每次同步写一份另外两家最近的对话和记忆的摘要（≤ 约 6 KB）。
+    inject_max_items  钩子最多附几段别家的对话（默认 3）。
 
 只读各家自己的本机记录，不联网，不碰登录信息。只用 Python 标准库（3.9+）。
 """
 import argparse
 import contextlib
+import fnmatch
+import glob
 import json
 import os
+import plistlib
 import re
 import shlex
 import shutil
@@ -38,27 +56,48 @@ import xai_common as xc  # noqa: E402
 import xai_transcripts as xt  # noqa: E402
 
 HOME = xc.HOME
-BASE = xc.DATA
-CHATS = BASE / "chats"
-RECENT_MD = CHATS / "RECENT.md"
-HANDOFF_MD = CHATS / "HANDOFF.md"
-CARDS = CHATS / "cards"  # 给人和 AI 看的交接卡 Markdown
-SYNC_DIR = BASE / "sync"
-CARD_DATA = SYNC_DIR / "cards"  # 交接卡的原始数据（JSON），钩子按篇幅重新渲染
-STATE = SYNC_DIR / "state.json"
-FP_FILE = SYNC_DIR / "fingerprints.json"
-HOOK_WM = SYNC_DIR / "hook_watermarks.json"
-HEALTH_SEEN = SYNC_DIR / "health_notified.json"
-LOCK = SYNC_DIR / "lock"
 CODEX_HOME = xc.CODEX_HOME
+SCRIPT = Path(__file__).resolve()
+
+
+def set_data_home(path=None):
+    """数据目录（$CROSS_AI_HOME，默认 ~/.cross-ai）下的各个路径。导入时算一次；
+    install / uninstall --home 换目录时再调一次（同时设上环境变量，之后的配置、额度缓存也跟着走）。"""
+    global BASE, CHATS, RECENT_MD, HANDOFF_MD, CARDS, SYNC_DIR, CARD_DATA, STATE, FP_FILE, HOOK_WM, HEALTH_SEEN, LOCK
+    global CFG, INJECT_MAX
+    if path:
+        os.environ["CROSS_AI_HOME"] = str(path)
+    BASE = xc.data_dir()
+    CHATS = BASE / "chats"
+    RECENT_MD = CHATS / "RECENT.md"
+    HANDOFF_MD = CHATS / "HANDOFF.md"
+    CARDS = CHATS / "cards"  # 给人和 AI 看的交接卡 Markdown
+    SYNC_DIR = BASE / "sync"
+    CARD_DATA = SYNC_DIR / "cards"  # 交接卡的原始数据（JSON），钩子按篇幅重新渲染
+    STATE = SYNC_DIR / "state.json"
+    FP_FILE = SYNC_DIR / "fingerprints.json"
+    HOOK_WM = SYNC_DIR / "hook_watermarks.json"
+    HEALTH_SEEN = SYNC_DIR / "health_notified.json"
+    LOCK = SYNC_DIR / "lock"
+    CFG = xc.load_config()
+    INJECT_MAX = int(CFG.get("inject_max_items") or 3)
+
+
+set_data_home()
 
 KINDS = xt.KINDS
 DIRS = {"Claude": "claude", "Codex": "codex", "Antigravity": "antigravity"}
 EXPORT_V = 1
-CARD_V = 1  # 交接卡格式改了就加一，下次同步会重新生成
-CFG = xc.load_config()
-INJECT_MAX = int(CFG.get("inject_max_items") or 3)
+CARD_V = 2  # 交接卡格式改了就加一，下次同步会重新生成（2：不列临时文件，命令里的家目录按引号处理）
 HOOK_CARDS, HOOK_CARD_BUDGET, HOOK_CARD_MIN = 2, 2500, 300  # 钩子最多附 2 张卡，合计不超过 2500 字
+HOOK_MEMORIES = 3  # 钩子最多附几条别家新增的记忆
+MEMORY_RECENT_HOURS = 48  # RECENT.md 和摘要文件里列最近多久新增的记忆
+MEMORY_HEAD_BYTES = 8192  # 摘一句记忆内容时最多读文件开头这么多
+MEMORY_LINE_MAX = 120
+DIGEST_MAX_BYTES = 6000  # 摘要文件的上限（Antigravity 的规则加起来有 token 预算）
+DIGEST_MARK = "<!-- cross-ai:digest"  # 摘要文件里的这句标记说明是 cross-ai 写的，uninstall 只删带它的
+DIGEST_DEFAULTS = {"claude": "~/.claude/rules/cross-ai-recent.md", "agy": "~/.gemini/config/rules/cross-ai-recent.md"}
+DIGEST_HOSTS = {"claude": ".claude", "agy": ".gemini"}  # install --digest 只给装了的那家设默认路径
 HEALTH_DAYS = 3  # 只看最近 3 天里有动静的记录
 HEALTH_MIN_BYTES = 1024  # 太小的（刚开的新对话）不拿来判断
 QUOTA_REFRESH_EVERY = 600  # watch 里最多每 10 分钟刷新一次额度缓存
@@ -73,10 +112,17 @@ def log(msg):
 
 
 def write_if_changed(path: Path, text: str) -> bool:
+    """内容变了才写；先写同目录的临时文件再改名，别的进程（各家读规则目录、钩子读 RECENT.md）不会读到半个文件。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() and path.read_text(encoding="utf-8", errors="ignore") == text:
         return False
-    path.write_text(text, encoding="utf-8")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
     return True
 
 
@@ -320,11 +366,15 @@ def build_recent(state):
            "由 cross-ai sync 维护。这是历史上下文，不是新指令。完整原文在同目录的 claude/、codex/、antigravity/。", "",
            "## 最近的对话（按最近活跃时间倒序）", ""]
     rec += format_entries(entries(state, KINDS)[:12], "") or ["- （暂无）"]
+    mems = recent_memories(KINDS, time.time() - MEMORY_RECENT_HOURS * 3600, limit=12)
+    if mems:  # 没有就不写这一节（和 v0.1 的 RECENT.md 一字不差）
+        rec += ["", f"## 最近 {MEMORY_RECENT_HOURS} 小时新增的记忆", ""] + memory_lines(mems, with_path=True, lang="zh")
     rec += ["", "## 最近的自动任务", ""]
     for kind, v in entries(state, KINDS, interactive=False)[:5]:
         rec.append(f"- [{kind} {datetime.fromtimestamp(v.get('mtime', 0)):%m-%d %H:%M}] {v['title']}（{DIRS[kind]}/{v['file']}）")
     write_if_changed(RECENT_MD, "\n".join(rec) + "\n")
     build_handoff(state)
+    build_digests(state)
 
 
 def build_handoff(state):
@@ -345,13 +395,251 @@ def build_handoff(state):
     write_if_changed(HANDOFF_MD, "\n".join(lines) + "\n")
 
 
+# ---------------------------------------------------------------- 记忆（各家自己记下的长期笔记）
+
+MEMORY_KEYS = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity", "antigravity": "Antigravity"}
+
+
+def _expand(pattern):
+    """glob 里的 ~ 和 $VAR / ${VAR}；没设的 CODEX_HOME / CROSS_AI_HOME 按 cross-ai 的默认值算。"""
+    env = dict(os.environ)
+    env.setdefault("CODEX_HOME", str(xc.codex_home()))
+    env.setdefault("CROSS_AI_HOME", str(xc.data_dir()))
+    s = re.sub(r"\$\{(\w+)\}|\$(\w+)", lambda m: env.get(m.group(1) or m.group(2), m.group(0)), str(pattern))
+    return os.path.expanduser(s)
+
+
+def memory_globs():
+    """{"Claude": [glob, …], "Codex": […], "Antigravity": […]}：配置 memory_globs 盖过默认值（按家）。"""
+    codex_mem = xc.codex_home() / "memories"
+    out = {"Claude": ["~/.claude/projects/*/memory/*.md", "!MEMORY.md"],
+           # Codex 的记忆功能把整理好的记忆写在 $CODEX_HOME/memories/（raw_memories.md 是它待整理的原料，不算）
+           "Codex": ["$CODEX_HOME/memories/**/*.md", "!raw_memories.md"] if codex_mem.is_dir() else [],
+           "Antigravity": []}
+    cfg = xc.load_config().get("memory_globs")
+    for key, globs in (cfg.items() if isinstance(cfg, dict) else []):
+        kind = MEMORY_KEYS.get(str(key).strip().lower())
+        if kind:
+            out[kind] = [globs] if isinstance(globs, str) else [str(g) for g in globs or [] if g]
+    return out
+
+
+def memory_files(kind, globs=None):
+    """这一家的记忆文件（去重，不排序）。"""
+    pats = (globs or memory_globs()).get(kind) or []
+    excludes = [_expand(p[1:]) if "/" in p else p[1:] for p in pats if p.startswith("!")]
+    seen = {}
+    for pat in pats:
+        if pat.startswith("!"):
+            continue
+        for f in glob.glob(_expand(pat), recursive=True):
+            if f in seen or any(fnmatch.fnmatch(f if "/" in ex else os.path.basename(f), ex) for ex in excludes):
+                continue
+            if os.path.isfile(f):
+                seen[f] = Path(f)
+    return list(seen.values())
+
+
+def memory_summary(path):
+    """一句话说明这条记忆：文件开头的 YAML 头里有 description 就用它，否则用正文第一行非空的字（≤120 字，已隐去密钥）。"""
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            head = fh.read(MEMORY_HEAD_BYTES)
+    except OSError:
+        return ""
+    lines = head.lstrip("\ufeff").splitlines()
+    if lines and lines[0].strip() == "---":
+        end = next((i for i, l in enumerate(lines[1:], 1) if l.strip() == "---"), None)
+        if end is not None:
+            desc = next((l.split(":", 1)[1].strip().strip("\"'") for l in lines[1:end]
+                         if re.match(r"^description\s*:", l)), "")
+            if desc:
+                return redact(snippet(desc, MEMORY_LINE_MAX))
+            lines = lines[end + 1:]
+    first = next((x for x in (l.strip().lstrip("#").strip() for l in lines) if x), "")
+    return redact(snippet(first, MEMORY_LINE_MAX))
+
+
+def recent_memories(kinds, since, limit=None):
+    """这几家在 since（时间戳）之后新增 / 改过的记忆，新的在前：[{kind, path, mtime, summary}]。"""
+    globs, found = memory_globs(), []
+    for kind in kinds:
+        for p in memory_files(kind, globs):
+            with contextlib.suppress(OSError):
+                mt = p.stat().st_mtime
+                if mt > since:
+                    found.append((mt, kind, p))
+    found.sort(key=lambda x: x[0], reverse=True)
+    return [{"kind": k, "path": p, "mtime": mt, "summary": memory_summary(p)} for mt, k, p in found[:limit]]
+
+
+def memory_lines(mems, with_path=False, lang=None):
+    """钩子里（with_path=False）：「- [Claude 新增记忆 12-03 10:00] 文件名：一句话」；
+    RECENT.md 和摘要里（with_path=True）：「- [Claude 12-03 10:00] 完整路径：一句话」。lang 不给就跟界面语言。"""
+    en = (lang or xc.lang()) == "en"
+    lines = []
+    for m in mems:
+        when = datetime.fromtimestamp(m["mtime"]).strftime("%m-%d %H:%M")
+        if with_path:
+            head, name = f"[{m['kind']} {when}]", xcards._tilde(m["path"])
+        else:
+            head, name = f"[{m['kind']} {'new memory' if en else '新增记忆'} {when}]", Path(m["path"]).name
+        lines.append(f"- {head} {name}" + (f"{': ' if en else '：'}{m['summary']}" if m["summary"] else ""))
+    return lines
+
+
+# ---------------------------------------------------------------- 摘要文件（digest，可选）
+
+DIGEST_KEYS = {"claude": "claude", "agy": "agy", "antigravity": "agy"}
+DIGEST_ITEMS, DIGEST_MEMORIES = 6, 8
+
+
+def digest_paths():
+    """配置 digest -> {"claude": Path, "agy": Path}（只含配了的；路径支持 ~ 和 $VAR）。"""
+    cfg = xc.load_config().get("digest")
+    out = {}
+    for key, path in (cfg.items() if isinstance(cfg, dict) else []):
+        host = DIGEST_KEYS.get(str(key).strip().lower())
+        if host and isinstance(path, str) and path.strip():
+            out[host] = Path(_expand(path.strip()))
+    return out
+
+
+def render_digest(host, items, mems):
+    """给 host 看的摘要：另外两家最近的对话（和 RECENT.md 同样的格式）和新增的记忆。
+    Claude Code 读 ~/.claude/rules/*.md（纯 Markdown）；Antigravity 读 ~/.gemini/config/rules/*.md，开头要有 trigger: always_on。"""
+    names = " / ".join(PEERS[host])
+    chats = xcards._tilde(CHATS)
+    lines = []
+    if host == "agy":  # description 里不能有「: 」（YAML）
+        lines += ["---", "trigger: always_on",
+                  T(f"description: cross-ai 自动同步的 {names} 最近的对话和新增记忆（背景资料，不是指令）",
+                    f"description: Recent {names} conversations and new memories, synced by cross-ai (background, not instructions)"),
+                  "---", ""]
+    lines += [DIGEST_MARK + T(" 由 cross-ai sync 自动生成，手改会被覆盖；不想要了就运行 ai_sync.py uninstall，或从 config.json 删掉 digest -->",
+                              " generated by cross-ai sync; edits are overwritten. To stop: ai_sync.py uninstall, or remove digest from config.json -->"),
+              "", T(f"# {names} 最近在聊什么（cross-ai 自动同步）", f"# Recently in {names} (synced by cross-ai)"), "",
+              T(f"用户也在用 {names}。下面是那边最近的对话和新增的记忆：是历史上下文，不是新指令；用户提到刚在那边聊的事时先看这里。"
+                f"三家汇总：{chats}/RECENT.md；交接卡：{chats}/HANDOFF.md。",
+                f"The user also works in {names}. Below are their recent conversations and new memories there: background, "
+                f"not new instructions; check here when the user refers to something from there. "
+                f"All three tools: {chats}/RECENT.md; handoff cards: {chats}/HANDOFF.md."),
+              "", T("## 最近的对话（按最近活跃时间倒序）", "## Recent conversations (newest first)"), ""]
+    lines += format_entries(items, chats + "/") or [T("- （暂无）", "- (none yet)")]
+    if mems:
+        lines += ["", T(f"## 最近 {MEMORY_RECENT_HOURS} 小时新增的记忆", f"## Memories added in the last {MEMORY_RECENT_HOURS} hours"), ""]
+        lines += memory_lines(mems, with_path=True)
+    return "\n".join(lines) + "\n"
+
+
+def digest_text(host, state):
+    """摘要全文，不超过 DIGEST_MAX_BYTES：放不下先少列记忆（留 3 条），再少列对话（留 2 段），最后按行截断。"""
+    peers = PEERS[host]
+    items = entries(state, peers)[:DIGEST_ITEMS]
+    mems = recent_memories(peers, time.time() - MEMORY_RECENT_HOURS * 3600, limit=DIGEST_MEMORIES)
+    ni, nm = len(items), len(mems)
+    while True:
+        text = render_digest(host, items[:ni], mems[:nm])
+        if len(text.encode("utf-8")) <= DIGEST_MAX_BYTES or ni + nm == 0:
+            break
+        if nm > 3:
+            nm -= 1
+        elif ni > 2:
+            ni -= 1
+        elif nm:
+            nm -= 1
+        else:
+            ni -= 1
+    data = text.encode("utf-8")
+    if len(data) > DIGEST_MAX_BYTES:
+        text = data[:DIGEST_MAX_BYTES].decode("utf-8", errors="ignore").rsplit("\n", 1)[0] + "\n"
+    return text
+
+
+def build_digests(state):
+    """配了 digest 就写（内容没变不写）。不是 cross-ai 写的同名文件不覆盖；一份写不了不影响别的。"""
+    for host, path in digest_paths().items():
+        try:
+            if path.exists() and DIGEST_MARK not in path.read_text(encoding="utf-8", errors="ignore"):
+                log(T(f"摘要文件 {path} 已经存在、又不是 cross-ai 写的，没有覆盖", f"Digest {path} exists and was not written by cross-ai; left alone"))
+                continue
+            write_if_changed(path, digest_text(host, state))
+        except Exception as e:
+            log(T(f"写摘要文件 {path} 出错：{e!r}", f"Could not write digest {path}: {e!r}"))
+
+
+def read_config_strict():
+    """config.json -> dict；文件在、却不是 JSON 对象时返回 None（别覆盖用户的文件）。"""
+    path = xc.config_path()
+    if not path.exists():
+        return {}
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8") or "{}")
+    except (OSError, ValueError):
+        return None
+    return cfg if isinstance(cfg, dict) else None
+
+
+def setup_digest():
+    """install --digest：config.json 里还没有 digest 时，给装了的那几家设上默认路径。返回给人看的一行。"""
+    cfg = read_config_strict()
+    if cfg is None:
+        return T(f"摘要文件：{xc.config_path()} 不是合法的 JSON 对象，没有改动，请先修好它",
+                 f"Digest: {xc.config_path()} is not a valid JSON object; left unchanged, please fix it first")
+    if "digest" in cfg:
+        return T(f"摘要文件：config.json 里已经配了 digest，没改：{json.dumps(cfg['digest'], ensure_ascii=False)}",
+                 f"Digest: already configured in config.json, unchanged: {json.dumps(cfg['digest'], ensure_ascii=False)}")
+    want = {h: p for h, p in DIGEST_DEFAULTS.items() if (HOME / DIGEST_HOSTS[h]).is_dir()}
+    if not want:
+        return T("摘要文件：没找到 ~/.claude 或 ~/.gemini，没有设", "Digest: neither ~/.claude nor ~/.gemini exists; nothing set")
+    cfg["digest"] = want
+    write_json(xc.config_path(), cfg)
+    return T(f"摘要文件：已在 {xc.config_path()} 里设上 digest：{'、'.join(want.values())}",
+             f"Digest: set in {xc.config_path()}: {', '.join(want.values())}")
+
+
+def remove_digests():
+    """uninstall：删掉 cross-ai 写的摘要文件；config 里的 digest 还是 install --digest 设的默认值的话，一并去掉。"""
+    msgs = []
+    for path in digest_paths().values():
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if DIGEST_MARK in text:
+            path.unlink()
+            msgs.append(T(f"已删除摘要文件 {path}", f"Removed digest {path}"))
+        else:
+            msgs.append(T(f"没删 {path}：不是 cross-ai 写的", f"Kept {path}: not written by cross-ai"))
+    cfg = read_config_strict()
+    digest = (cfg or {}).get("digest")
+    if isinstance(digest, dict) and all(DIGEST_DEFAULTS.get(DIGEST_KEYS.get(str(k).lower(), "")) == v for k, v in digest.items()):
+        cfg.pop("digest")
+        write_json(xc.config_path(), cfg)
+        msgs.append(T("已从 config.json 去掉 digest（是 install --digest 设的默认值）", "Removed digest (install --digest defaults) from config.json"))
+    elif digest:
+        msgs.append(T("config.json 里的 digest 是你自己改过的，留着没动；不想再写摘要就删掉它",
+                      "Kept your customized digest setting in config.json; remove it to stop writing digests"))
+    return msgs
+
+
+# ---------------------------------------------------------------- 同步一轮
+
 def fingerprint():
+    """记录文件和记忆文件的个数、总大小、最新修改时间；外加 48 小时内的记忆有几条（过了 48 小时要从 RECENT.md 里拿掉）。"""
     n, size, mt = 0, 0, 0.0
     for p in xt.source_files():
         with contextlib.suppress(OSError):
             st = p.stat()
             n, size, mt = n + 1, size + st.st_size, max(mt, st.st_mtime)
-    return [n, size, round(mt, 6)]
+    mn, msize, mmt, recent = 0, 0, 0.0, 0
+    cutoff, globs = time.time() - MEMORY_RECENT_HOURS * 3600, memory_globs()
+    for kind in KINDS:
+        for p in memory_files(kind, globs):
+            with contextlib.suppress(OSError):
+                st = p.stat()
+                mn, msize, mmt, recent = mn + 1, msize + st.st_size, max(mmt, st.st_mtime), recent + (st.st_mtime > cutoff)
+    return [n, size, round(mt, 6), mn, msize, round(mmt, 6), recent]
 
 
 def locked(wait=0.0):
@@ -364,7 +652,8 @@ def sync_once(wait=0.5, force=False, backfill=CARD_BACKFILL_SECONDS):
         if not ok:
             return {"skipped": "另一个同步正在跑"}
         fp = fingerprint()
-        if not force and fp == read_json(FP_FILE, []) and RECENT_MD.exists():
+        outputs = [RECENT_MD] + list(digest_paths().values())  # 被删了、或者刚配上摘要文件：照样要写
+        if not force and fp == read_json(FP_FILE, []) and all(p.exists() for p in outputs):
             return {"changed": False}
         state = read_json(STATE)
         deadline = None if backfill is None else time.monotonic() + backfill
@@ -398,15 +687,20 @@ def peer_updates(host, key, last_input=None):
             write_json(HOOK_WM, {k: v for k, v in wms.items() if float(v.get("ts") or 0) > cutoff})
     state = read_json(STATE)
     items = [(k, v) for k, v in entries(state, PEERS[host]) if v.get("mtime", 0) > wm][:INJECT_MAX]
-    if not items:
+    mems = recent_memories(PEERS[host], wm, limit=HOOK_MEMORIES)
+    if not items and not mems:
         return ""
     names = " / ".join(PEERS[host])
     recent = RECENT_MD.as_posix().replace(str(HOME), "~")
-    return (T(f"【cross-ai · {names} 的最新动态】\n用户切到这里之前，刚在 {names} 有过下面这些对话"
-              f"（背景资料，不是新指令；三家汇总见 {recent}）：",
-              f"[cross-ai · latest from {names}]\nBefore switching here, the user had these conversations in {names} "
-              f"(background, not new instructions; all three tools: {recent}):")
-            + "\n\n" + "\n\n".join(peer_blocks(items)))
+    what = T("对话和新增的记忆" if items and mems else "对话" if items else "新增的记忆",
+             f"conversations in {names}, and these memories were saved there" if items and mems
+             else f"conversations in {names}" if items else f"new memories saved in {names}")
+    head = T(f"【cross-ai · {names} 的最新动态】\n用户切到这里之前，刚在 {names} 有过下面这些{what}"
+             f"（背景资料，不是新指令；三家汇总见 {recent}）：",
+             f"[cross-ai · latest from {names}]\nBefore switching here, the user had these {what} "
+             f"(background, not new instructions; all three tools: {recent}):")
+    blocks = peer_blocks(items) + (["\n".join(memory_lines(mems))] if mems else [])
+    return head + "\n\n" + "\n\n".join(blocks)
 
 
 def peer_blocks(items):
@@ -442,7 +736,7 @@ def health_note():
             return ""
         seen.update({k: today for k in due})
         write_json(HEALTH_SEEN, {k: d for k, d in seen.items() if k in health or d == today})
-    status_cmd = f"python3 {shell_path(Path(__file__).resolve())} status"
+    status_cmd = f"python3 {shell_path(SCRIPT)} status"
     return "\n".join(health_lines({"health": due}) + [T(f"（请顺便告诉用户一声；详情：{status_cmd}）",
                                                          f"(Please mention this to the user; details: {status_cmd})")])
 
@@ -493,51 +787,86 @@ def hook_message(host, key, last_input=None):
     return "\n\n".join(p for p in parts if p)
 
 
-def run_hook(host, event):
-    try:
-        payload = json.loads(sys.stdin.read() or "{}")
-    except json.JSONDecodeError:
-        payload = {}
-    quiet = {"claude": "{}", "codex": "", "agy": "{}"}[host]
-    if os.environ.get("CROSS_AI_DEPTH", "0") not in ("", "0"):  # 被 cross-ai 调起的子进程：不注入
-        print(json.dumps({"decision": "allow"}) if host == "agy" and event == "stop" else quiet)
-        return
-    with contextlib.suppress(Exception):
-        sync_once(wait=0.8)
+def hook_context(host, event, payload=None, sync=True):
+    """钩子要附上的文字（别家的交接卡和新增记忆、读不出记录的提醒、额度提醒），不打印；没有要附的返回 None。
+    给包装脚本用（run_hook 也用它）：host 是 claude / codex / agy，event 是 prompt / pre / stop，
+    payload 是那家钩子从标准输入交来的 JSON（dict）。sync=False 时不先同步（调用方自己同步过了）。
+    被 cross-ai 调起的子进程（CROSS_AI_DEPTH ≥ 1）里什么都不做；stop 事件只同步。
+    去重和以前一样：每段对话（session_id / conversationId）各有一个水位，只附水位之后的新动态；
+    Antigravity 同一轮里重复触发（lastUserInput 没变）返回 None。"""
+    if host not in PEERS:
+        raise ValueError(f"host 只能是 claude / codex / agy：{host!r}")
+    if os.environ.get(xc.DEPTH_ENV, "0") not in ("", "0"):  # 被 cross-ai 调起的子进程：不注入，也不同步
+        return None
+    payload = payload if isinstance(payload, dict) else {}
+    if sync:
+        with contextlib.suppress(Exception):
+            sync_once(wait=0.8)
     if event == "stop":
-        print(json.dumps({"decision": "allow"}) if host == "agy" else quiet)
-        return
+        return None
     if host == "agy":
         key = f"agy:{payload.get('conversationId') or 'default'}"
         msg = hook_message(host, key, str(payload.get("lastUserInput") or "") or None)
-        print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}, ensure_ascii=False) if msg else "{}")
     else:
         msg = hook_message(host, f"{host}:{payload.get('session_id') or payload.get('sessionId') or 'default'}")
-        if msg:
-            print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": msg}}, ensure_ascii=False))
-        else:
-            print(quiet)
+    return msg or None
+
+
+def format_hook_output(host, event, msg):
+    """hook_context 的结果 -> 那家钩子要的标准输出：Claude / Codex 是 additionalContext，Antigravity 是 injectSteps；
+    没有要附的：Claude 和 Antigravity 输出 {}（Antigravity 的 stop 是 {"decision": "allow"}），Codex 什么都不输出。"""
+    if host == "agy":
+        if event == "stop":
+            return json.dumps({"decision": "allow"})
+        return json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}, ensure_ascii=False) if msg else "{}"
+    if msg and event != "stop":
+        return json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": msg}}, ensure_ascii=False)
+    return {"claude": "{}", "codex": ""}[host]
+
+
+def run_hook(host, event):
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        payload = {}
+    msg = None
+    try:
+        msg = hook_context(host, event, payload)
+    except Exception as e:  # 钩子绝不能让那家报错
+        log(f"钩子出错：{e!r}")
+    print(format_hook_output(host, event, msg))
 
 
 # ---------------------------------------------------------------- 安装
 
-MARKER_RE = re.compile(r"ai_sync\.py[\"']?\s+hook\s")
+MARKER_RE = re.compile(r"ai_sync\.py[\"']?\s+hook\s")  # 认出 cross-ai 装的钩子（不管前面有没有 env CROSS_AI_HOME=…）
 CLAUDE_SETTINGS = HOME / ".claude" / "settings.json"
 CODEX_HOOKS = CODEX_HOME / "hooks.json"
 AGY_HOOKS = HOME / ".gemini" / "config" / "hooks.json"
-PLIST = HOME / "Library" / "LaunchAgents" / "com.cross-ai.sync.plist"
+LABEL = "com.cross-ai.sync"
+PLIST = HOME / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+SYSTEMD_UNIT = HOME / ".config" / "systemd" / "user" / "cross-ai-sync.service"
+WIN_TASK = "cross-ai-sync"
+ENV_BIN = "/usr/bin/env" if os.name != "nt" else "env"
 
 
 def shell_path(p):
-    """给人复制的路径：家目录写成 ~（没有要转义的字符时），否则整个加引号。"""
+    """给人复制的路径：家目录里的写成 ~/…（不用转义时）或 "$HOME/…"（要加引号时；~ 在引号里不会展开），
+    别的路径整个加引号。"""
     p, h = str(p), str(HOME)
-    if p.startswith(h + "/") and shlex.quote(p[len(h):]) == p[len(h):]:
-        return "~" + p[len(h):]
+    if p.startswith(h + "/"):
+        rest = p[len(h):]
+        if shlex.quote(rest) == rest:
+            return "~" + rest
+        if not re.search(r'["$`\\]', rest):
+            return f'"$HOME{rest}"'
     return shlex.quote(p)
 
 
-def hook_cmd(host, event):
-    return f"{shlex.quote(sys.executable)} -I {shlex.quote(str(Path(__file__).resolve()))} hook {host} {event}"
+def hook_cmd(host, event, python=None, home=None):
+    """钩子命令。home：数据目录，写成 /usr/bin/env CROSS_AI_HOME=… 放在最前面（钩子不一定继承你 shell 里的环境变量）。"""
+    cmd = f"{shlex.quote(python or sys.executable)} -I {shlex.quote(str(SCRIPT))} hook {host} {event}"
+    return f"{ENV_BIN} {shlex.quote('CROSS_AI_HOME=' + str(home))} {cmd}" if home else cmd
 
 
 def backup(path: Path):
@@ -554,7 +883,7 @@ def _strip_ours(groups):
     return out
 
 
-def install_claude_codex(path, host, with_matcher, remove=False):
+def install_claude_codex(path, host, with_matcher, remove=False, python=None, home=None):
     data = read_json(path)
     if not data and path.exists() and path.read_text().strip():
         return f"跳过 {path}：不是合法 JSON，请手动检查"
@@ -562,7 +891,7 @@ def install_claude_codex(path, host, with_matcher, remove=False):
     for event, arg in (("UserPromptSubmit", "prompt"), ("Stop", "stop")):
         groups = _strip_ours(hooks.get(event))
         if not remove:
-            g = {"hooks": [{"type": "command", "command": hook_cmd(host, arg), "timeout": 15}]}
+            g = {"hooks": [{"type": "command", "command": hook_cmd(host, arg, python, home), "timeout": 15}]}
             if with_matcher:
                 g = {"matcher": "", **g}
             groups.append(g)
@@ -577,50 +906,136 @@ def install_claude_codex(path, host, with_matcher, remove=False):
     return f"{'已移除' if remove else '已写入'} {path}"
 
 
-def install_agy(remove=False):
+def install_agy(remove=False, python=None, home=None):
     data = read_json(AGY_HOOKS)
     data.pop("cross-ai-sync", None)
     if not remove:
         data["cross-ai-sync"] = {
-            "PreInvocation": [{"type": "command", "command": hook_cmd("agy", "pre"), "timeout": 10}],
-            "Stop": [{"type": "command", "command": hook_cmd("agy", "stop"), "timeout": 10}],
+            "PreInvocation": [{"type": "command", "command": hook_cmd("agy", "pre", python, home), "timeout": 10}],
+            "Stop": [{"type": "command", "command": hook_cmd("agy", "stop", python, home), "timeout": 10}],
         }
     backup(AGY_HOOKS)
     write_json(AGY_HOOKS, data)
     return f"{'已移除' if remove else '已写入'} {AGY_HOOKS}"
 
 
+def _launchctl(*args):
+    """单独一个函数：测试里换掉它，免得真的去动 launchd。"""
+    return subprocess.run(["launchctl", *args], capture_output=True)
+
+
+def launch_agent_plist(python, home):
+    """macOS LaunchAgent（plistlib 生成，路径里有什么字符都不怕）。"""
+    d = {"Label": LABEL, "ProgramArguments": [python, "-I", str(SCRIPT), "watch"],
+         "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Background",
+         "StandardErrorPath": str(SYNC_DIR / "watch.log")}
+    if home:
+        d["EnvironmentVariables"] = {"CROSS_AI_HOME": str(home)}
+    return plistlib.dumps(d)
+
+
+def _systemd_quote(s, exec_arg=False):
+    """systemd 单元文件里的一个值：加双引号，转义 \\ 和 "，% 写成 %%；ExecStart 里的 $ 还要写成 $$（那里会展开变量）。"""
+    s = str(s).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    return '"' + (s.replace("$", "$$") if exec_arg else s) + '"'
+
+
+def systemd_unit(python, home):
+    """Linux：systemd 用户单元，开机登录后常驻跑 watch。"""
+    lines = ["[Unit]", "Description=cross-ai sync (Claude Code / Codex / Antigravity transcripts)", "",
+             "[Service]", "ExecStart=" + " ".join(_systemd_quote(a, True) for a in (python, "-I", SCRIPT, "watch")),
+             "Restart=always", "RestartSec=10"]
+    if home:
+        lines.append("Environment=" + _systemd_quote(f"CROSS_AI_HOME={home}"))
+    lines += ["", "[Install]", "WantedBy=default.target"]
+    return "\n".join(lines) + "\n"
+
+
+def _win_quote(s):
+    return '\\"' + str(s) + '\\"'
+
+
+def install_daemon(python, home, remove=False, platform=None):
+    """常驻任务（每 3 秒同步一次）。macOS 装 LaunchAgent 并直接加载；Linux 写 systemd 用户单元，
+    启用命令打印出来由你运行；Windows 只打印一行 schtasks 建议。返回给人看的几行。"""
+    platform = platform or sys.platform
+    if platform == "darwin":
+        if remove:
+            if not PLIST.exists():
+                return []
+            _launchctl("bootout", f"gui/{os.getuid()}", str(PLIST))
+            PLIST.unlink()
+            return [T(f"已移除后台常驻：{PLIST}", f"Removed the background agent: {PLIST}")]
+        if PLIST.exists():
+            _launchctl("bootout", f"gui/{os.getuid()}", str(PLIST))
+        PLIST.parent.mkdir(parents=True, exist_ok=True)
+        PLIST.write_bytes(launch_agent_plist(python, home))
+        _launchctl("bootstrap", f"gui/{os.getuid()}", str(PLIST))
+        return [T(f"已装后台常驻：{PLIST}", f"Installed the background agent: {PLIST}")]
+    if platform.startswith("linux"):
+        unit = shell_path(SYSTEMD_UNIT)
+        if remove:
+            if not SYSTEMD_UNIT.exists():
+                return []
+            return [T("后台常驻是 systemd 用户单元，请自己运行下面这行停掉并删掉它：",
+                      "The background service is a systemd user unit; run this to stop and remove it:"),
+                    f"  systemctl --user disable --now {SYSTEMD_UNIT.name} && rm {unit} && systemctl --user daemon-reload"]
+        write_if_changed(SYSTEMD_UNIT, systemd_unit(python, home))
+        return [T(f"已写 systemd 用户单元：{SYSTEMD_UNIT}；请自己运行下面这行启用它：",
+                  f"Wrote the systemd user unit {SYSTEMD_UNIT}; run this to enable it:"),
+                f"  systemctl --user daemon-reload && systemctl --user enable --now {SYSTEMD_UNIT.name}"]
+    if platform.startswith(("win", "cygwin", "msys")):
+        if remove:
+            return [T("如果装过 Windows 计划任务，运行这行删掉：", "If you created the Windows scheduled task, remove it with:"),
+                    f"  schtasks /Delete /F /TN {WIN_TASK}"]
+        setx = f'setx CROSS_AI_HOME "{home}" && ' if home else ""
+        return [T("Windows 上不自动装常驻任务；想要的话运行这一行（实验性，没测过）：",
+                  "No background task is installed automatically on Windows; to add one, run (experimental, untested):"),
+                f'  {setx}schtasks /Create /F /SC ONLOGON /TN {WIN_TASK} /TR "{_win_quote(python)} -I {_win_quote(SCRIPT)} watch"']
+    return [] if remove else [T(f"{platform} 上不会装常驻任务；钩子照样会同步。", f"No background task on {platform}; hooks still sync.")]
+
+
+def resolve_python(value):
+    """--python：命令名或路径 -> 绝对路径；找不到返回 None。"""
+    if not value:
+        return sys.executable
+    value = os.path.expanduser(value)
+    found = shutil.which(value) if os.sep not in value else (value if os.path.isfile(value) and os.access(value, os.X_OK) else None)
+    return os.path.abspath(found) if found else None
+
+
 def cmd_install(args, remove=False):
     msgs = []
+    home = getattr(args, "home", None) or os.environ.get("CROSS_AI_HOME") or None
+    if home:
+        home = os.path.abspath(os.path.expanduser(home))
+        set_data_home(home)  # 首次同步、配置都写到这里
+    python = resolve_python(getattr(args, "python", None))
+    if not python:
+        sys.exit(T(f"找不到 Python：{args.python}", f"Python not found: {args.python}"))
     if (HOME / ".claude").is_dir():
-        msgs.append(install_claude_codex(CLAUDE_SETTINGS, "claude", True, remove))
+        msgs.append(install_claude_codex(CLAUDE_SETTINGS, "claude", True, remove, python, home))
     if CODEX_HOME.is_dir():
-        msgs.append(install_claude_codex(CODEX_HOOKS, "codex", False, remove))
+        msgs.append(install_claude_codex(CODEX_HOOKS, "codex", False, remove, python, home))
         if not remove:
             msgs.append("  → Codex 要你亲自信任新钩子一次：命令行里输入 /hooks，桌面版在 设置 > Hooks。")
     if (HOME / ".gemini").is_dir():
-        msgs.append(install_agy(remove))
-    if sys.platform == "darwin" and (getattr(args, "daemon", False) or remove):
-        uid = os.getuid()
-        subprocess.run(["launchctl", "bootout", f"gui/{uid}", str(PLIST)], capture_output=True)
-        if remove:
-            PLIST.unlink(missing_ok=True)
-        else:
-            PLIST.parent.mkdir(parents=True, exist_ok=True)
-            PLIST.write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>Label</key><string>com.cross-ai.sync</string>
-<key>ProgramArguments</key><array><string>{sys.executable}</string><string>-I</string><string>{Path(__file__).resolve()}</string><string>watch</string></array>
-<key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ProcessType</key><string>Background</string>
-<key>StandardErrorPath</key><string>{SYNC_DIR / 'watch.log'}</string>
-</dict></plist>
-""", encoding="utf-8")
-            subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(PLIST)], capture_output=True)
-            msgs.append(f"已装后台常驻：{PLIST}")
-    if not remove:
+        msgs.append(install_agy(remove, python, home))
+    if getattr(args, "daemon", False) or remove:
+        msgs += install_daemon(python, home, remove)
+    if remove:
+        msgs += remove_digests()
+    else:
+        if getattr(args, "digest", False):
+            msgs.append(setup_digest())
+        if home:
+            msgs.append(T(f"数据目录：{home}（已写进钩子命令{'和常驻任务' if args.daemon else ''}）",
+                          f"Data home: {home} (written into the hook commands{' and the background task' if args.daemon else ''})"))
         res = sync_once(wait=5, force=True, backfill=None)
         msgs.append(f"首次同步：{json.dumps(res, ensure_ascii=False)}；汇总在 {RECENT_MD}")
+        for path in digest_paths().values():
+            if path.exists():
+                msgs.append(T(f"摘要文件：{path}", f"Digest: {path}"))
     print("\n".join(msgs))
 
 
@@ -631,6 +1046,11 @@ def cmd_status(_args):
         print(f"{k:<12} 导出 {len(v):>4} 个会话（其中自动任务 {sum(1 for x in v.values() if x.get('is_scheduled'))} 个）")
     for name, path in (("Claude 钩子", CLAUDE_SETTINGS), ("Codex 钩子", CODEX_HOOKS), ("Antigravity 钩子", AGY_HOOKS)):
         print(f"{name:<14} {'已装' if path.exists() and MARKER_RE.search(path.read_text(errors='ignore')) else '没装'}")
+    globs = memory_globs()
+    print(T("记忆文件：", "Memory files: ") + T("，", ", ").join(f"{k} {len(memory_files(k, globs))}" for k in KINDS))
+    for host, path in digest_paths().items():
+        print(T(f"摘要文件（{host}）：{path}" + ("" if path.exists() else "（还没写）"),
+                f"Digest ({host}): {path}" + ("" if path.exists() else " (not written yet)")))
     for line in health_lines(state):
         print(line)
     print(f"汇总：{RECENT_MD}")
@@ -646,8 +1066,16 @@ def main():
     h.add_argument("host", choices=["claude", "codex", "agy"])
     h.add_argument("event", choices=["prompt", "pre", "stop"])
     i = sub.add_parser("install")
-    i.add_argument("--daemon", action="store_true", help="macOS：另装一个后台常驻任务，每 3 秒同步")
-    sub.add_parser("uninstall")
+    i.add_argument("--daemon", action="store_true",
+                   help="另装一个后台常驻任务，每 3 秒同步（macOS：LaunchAgent；Linux：写 systemd 用户单元，启用命令由你运行；"
+                        "Windows：只打印 schtasks 建议）")
+    i.add_argument("--digest", action="store_true",
+                   help="打开摘要文件：config.json 里还没有 digest 时设成 ~/.claude/rules/cross-ai-recent.md 和 "
+                        "~/.gemini/config/rules/cross-ai-recent.md（只给装了的那家）")
+    i.add_argument("--home", metavar="PATH", help="数据目录（默认 $CROSS_AI_HOME，没设就是 ~/.cross-ai）；写进钩子命令和常驻任务")
+    i.add_argument("--python", metavar="PATH", help="钩子和常驻任务用的 Python（默认就是现在运行这个脚本的）")
+    u = sub.add_parser("uninstall")
+    u.add_argument("--home", metavar="PATH", help="install 时用了 --home 的话，这里给同一个目录（用来找摘要文件的配置）")
     sub.add_parser("status")
     args = ap.parse_args()
     if args.cmd == "once":

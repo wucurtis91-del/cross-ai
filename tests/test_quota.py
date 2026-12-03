@@ -304,6 +304,44 @@ class NoteTest(Base):
         self.assertIn("Quota: Claude's 5-hour limit is down to 9%", note)
         self.assertIn("Codex 80% left", note)
 
+    def test_agy_note_judges_the_gemini_group(self):
+        gem5 = {"name": "5h", "group": "Gemini Models", "remaining_percent": 10.0, "resets_at_iso": FAR_ISO}
+        gemw = {"name": "weekly", "group": "Gemini Models", "remaining_percent": 60.0, "resets_at_iso": "2099-01-05T00:00:00Z"}
+        cg = {"name": "weekly", "group": "Claude and GPT models", "remaining_percent": 100.0, "resets_at_iso": None}
+        self.write_cache("agy", [gem5, gemw, cg])
+        note = xq.low_quota_note("agy")
+        self.assertIn("Antigravity 的「Gemini 模型 · 5 小时」额度只剩 10%", note)
+        self.assertIn("agy 里的 Claude/GPT 模型还剩 100%，可以换用", note)
+        self.assertIn("transfer --to codex", note)
+        # 只有 Claude/GPT 那组见底：默认看 Gemini，不提醒；别家的提醒里 Antigravity 也按 Gemini 那组算
+        self.write_cache("agy", [dict(gem5, remaining_percent=50.0), dict(cg, remaining_percent=5.0, resets_at_iso=FAR_ISO)])
+        self.assertIsNone(xq.low_quota_note("agy"))
+        self.assertIn("Antigravity 剩 50%", xq.low_quota_note("claude"))
+        # 配置成看 Claude/GPT 那组：提醒它，并提 Gemini 还剩多少
+        xc.write_json(xc.config_path(), {"agy_quota_group": "claude"})
+        note = xq.low_quota_note("agy")
+        self.assertIn("「Claude/GPT 模型 · 每周」额度只剩 5%", note)
+        self.assertIn("agy 里的 Gemini 模型还剩 50%，可以换用", note)
+        # 空字符串：所有组一起看（最紧的就是 5%），没有「换个模型」的说法
+        xq.quota_dir().joinpath("notified.json").unlink()
+        xc.write_json(xc.config_path(), {"agy_quota_group": ""})
+        note = xq.low_quota_note("agy")
+        self.assertIn("只剩 5%", note)
+        self.assertNotIn("agy 里的", note)
+        # 组名对不上（agy 改了名字）：退回到所有窗口；另一组也很紧时不说「可以换用」
+        xq.quota_dir().joinpath("notified.json").unlink()
+        xc.write_json(xc.config_path(), {"agy_quota_group": "Gemini", "lang": "en"})
+        self.write_cache("agy", [dict(gem5, group="Pro models"), dict(cg, group="Flash models", remaining_percent=3.0, resets_at_iso=FAR_ISO)])
+        self.assertIn("down to 3%", xq.low_quota_note("agy"))
+        xq.quota_dir().joinpath("notified.json").unlink()
+        self.write_cache("agy", [gem5, dict(cg, remaining_percent=12.0, resets_at_iso=FAR_ISO)])
+        note = xq.low_quota_note("agy")
+        self.assertIn("Gemini models · 5-hour limit is down to 10%", note)
+        self.assertIn("In agy, Claude/GPT models still have 12% left.", note)
+        self.assertNotIn("switching", note)
+        self.assertEqual(xq.group_split([gem5, cg], "gemini"), ([gem5], {"Claude and GPT models": cg}))
+        self.assertEqual(xq.group_split([gem5, cg], ""), ([gem5, cg], {}))
+
     def test_no_peers_or_peers_low(self):
         xq.cache_path("codex").unlink()
         xq.cache_path("agy").unlink()

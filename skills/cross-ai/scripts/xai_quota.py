@@ -25,6 +25,8 @@
         host 自己最紧的窗口剩余 ≤ 阈值（配置 quota_warn_percent，默认 15）时给一句提醒，
         带重置时间、另外两家剩多少、建议 cross-ai transfer --to <最宽裕的一家>；
         同一个窗口在同一次重置之前只提醒一次（记在 $CROSS_AI_HOME/quota/notified.json）。
+        Antigravity 的额度按模型分组：只看配置 agy_quota_group（默认 "Gemini"，按组名包含它来认；
+        设成空字符串就看全部）那一组，另外几组剩多少作为「换个模型」的选择一并提一句。
 给后台循环和 quota --refresh 用的（可能起进程）：
     refresh(vendors=None, force=False, claude_cli=False) -> snapshot()
 """
@@ -47,6 +49,7 @@ NAMES = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity"}
 _ALIASES = {"claude": "claude", "codex": "codex", "agy": "agy", "antigravity": "agy", "gemini": "agy"}
 AGY_TTL = 600  # agy usage 至少隔这么多秒才再起一次
 DEFAULT_WARN = 15  # 剩余 ≤ 这个百分比就提醒（配置 quota_warn_percent）
+DEFAULT_AGY_GROUP = "Gemini"  # 额度提醒看 Antigravity 的哪一组模型（配置 agy_quota_group）
 ROLLOUT_SCAN = 30  # Codex：最多看最近这么多个对话记录
 STATUSLINE_WRITE_EVERY = 60  # 额度没变时，状态栏最多每分钟写一次缓存
 CHAIN_TIMEOUT = 10
@@ -572,11 +575,63 @@ def best_vendor(snap, exclude=()):
     return max(cands, key=lambda x: x[1]) if cands else None
 
 
+def agy_quota_group():
+    """额度提醒看 Antigravity 哪一组模型（配置 agy_quota_group，默认 Gemini；空字符串 / null 表示全部一起看）。"""
+    g = xc.load_config().get("agy_quota_group", DEFAULT_AGY_GROUP)
+    return str(g).strip() if g else ""
+
+
+def group_split(windows, group):
+    """按模型分组拆开 Antigravity 的窗口：(组名包含 group 的窗口, {其余各组的组名: 该组最紧的窗口})。
+    group 为空、或者没有一个窗口对得上（组名改了）时，所有窗口都算要看的，其余为空。"""
+    windows = [w for w in windows or [] if isinstance(w, dict)]
+    g = str(group or "").strip().lower()
+    mine = [w for w in windows if g and g in str(w.get("group") or "").lower()]
+    if not mine:
+        return windows, {}
+    others = {}
+    for w in windows:
+        if g in str(w.get("group") or "").lower():
+            continue
+        name = str(w.get("group") or "")
+        if name not in others or w["remaining_percent"] < others[name]["remaining_percent"]:
+            others[name] = w
+    return mine, others
+
+
+def judged_lowest(snap, v):
+    """提醒时拿来判断的那个窗口：一般是这家最紧的窗口；Antigravity 只在 agy_quota_group 那组里找。"""
+    info = snap.get(v) or {}
+    if v != "agy":
+        return info.get("lowest")
+    mine, _ = group_split(info.get("windows"), agy_quota_group())
+    return min(mine, key=lambda w: w["remaining_percent"]) if mine else None
+
+
+def _group_alternatives(snap, thr):
+    """Antigravity 里别的模型组还剩多少（换个模型接着用），一句话；没有别的组返回 ("", "")。"""
+    _, others = group_split((snap.get("agy") or {}).get("windows"), agy_quota_group())
+    zh, en = [], []
+    for name, w in others.items():
+        gzh, gen = _GROUP_LABELS.get(name, (name or "?", name or "?"))
+        pct = _pct(w["remaining_percent"])
+        roomy = w["remaining_percent"] > thr
+        zh.append(f"agy 里的 {gzh}还剩 {pct}" + ("，可以换用" if roomy else ""))
+        en.append(f"in agy, {gen} still have {pct} left" + (" (switching models is an option)" if roomy else ""))
+    if not zh:
+        return "", ""
+    en = "; ".join(en)
+    return "；".join(zh) + "。", f" {en[0].upper()}{en[1:]}."
+
+
 def _note_text(v, low, snap, thr):
     pct, when = _pct(low["remaining_percent"]), _when(low.get("resets_at_iso"))
     zh = f"{MARK} 额度提醒：{NAMES[v]} 的「{low['label']}」额度只剩 {pct}" + (f"（{when} 重置）" if when else "") + "。"
     en = f"{MARK} Quota: {NAMES[v]}'s {low['label']} limit is down to {pct}" + (f" (resets {when})" if when else "") + "."
-    others = [(o, snap[o]["lowest"]["remaining_percent"]) for o in VENDORS if o != v and (snap.get(o) or {}).get("lowest")]
+    if v == "agy":
+        azh, aen = _group_alternatives(snap, thr)
+        zh, en = zh + azh, en + aen
+    others = [(o, judged_lowest(snap, o)["remaining_percent"]) for o in VENDORS if o != v and judged_lowest(snap, o)]
     if others:
         zh += "其他家：" + "，".join(f"{NAMES[o]} 剩 {_pct(p)}" for o, p in others) + "。"
         en += " Others: " + ", ".join(f"{NAMES[o]} {_pct(p)} left" for o, p in others) + "."
@@ -598,7 +653,7 @@ def low_quota_note(host, threshold=None):
     try:
         v = vendor_of(host)
         snap = snapshot()
-        low = (snap.get(v) or {}).get("lowest")
+        low = judged_lowest(snap, v)
         thr = warn_threshold() if threshold is None else float(threshold)
         if not low or low["remaining_percent"] > thr:
             return None
