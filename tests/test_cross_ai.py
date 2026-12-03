@@ -182,17 +182,7 @@ class CrossAITest(unittest.TestCase):
         p = self.run_xai("jobs", check=0)
         self.assertIn(jid, p.stdout)
 
-    # ---------------------------------------------------------------- transfer
-    def test_transfer_claude_session_to_codex(self):
-        proj = self.home / ".claude" / "projects" / "-tmp-proj"
-        proj.mkdir(parents=True)
-        (proj / "abc-123.jsonl").write_text('{"type":"user","message":{"content":"hi"}}\n')
-        p = self.run_xai("transfer", "--session", "abc-123", check=0)
-        self.assertIn("thread-fake-1", p.stdout)
-        self.assertIn("codex resume thread-fake-1", p.stdout)
-
-    def test_transfer_only_to_codex(self):
-        self.run_xai("transfer", "--to", "agy", check=2)
+    # transfer 的测试在 tests/test_transfer.py
 
     # ---------------------------------------------------------------- quota / check
     def test_quota_and_check_do_not_print_email(self):

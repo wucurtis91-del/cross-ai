@@ -3,7 +3,7 @@
 
     cross_ai.py ask      --to codex[,agy] [选项] "问题"   问题写 - 表示从标准输入读
     cross_ai.py review   --to codex[,agy] [--base REF | --commit SHA] [--focus 文字]
-    cross_ai.py transfer --to codex [--session ID|路径]   把一段 Claude Code 对话整段交给 Codex 接着聊
+    cross_ai.py transfer --to codex|claude|agy [--from …]  把一段对话整段转到另一家接着聊（xai_transfer.py）
     cross_ai.py jobs | status ID | result ID | cancel ID  后台任务（ask / review 加 --background）
     cross_ai.py quota [--claude]                          看剩余额度
     cross_ai.py check                                     看三家命令行装了没、登录了没
@@ -12,17 +12,14 @@
 不读取、不转发任何登录令牌。只用 Python 标准库（3.9+）。
 """
 import argparse
-import hashlib
 import importlib
 import json
 import os
-import queue
 import re
 import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -614,142 +611,6 @@ def cmd_review(args):
         sys.exit(1)
 
 
-# ---------------------------------------------------------------- transfer（Claude Code → Codex）
-
-def claude_project_dir(cwd):
-    return HOME / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd)
-
-
-def resolve_claude_session(value, cwd):
-    if value:
-        p = Path(value).expanduser()
-        if p.suffix == ".jsonl" and p.is_file():
-            return p.resolve()
-        hits = list((HOME / ".claude" / "projects").glob(f"*/{value}.jsonl"))
-        if hits:
-            return hits[0].resolve()
-        die(f"找不到 Claude 会话 {value}（要会话 ID 或 .jsonl 路径）。")
-    sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
-    if sid:
-        hits = list((HOME / ".claude" / "projects").glob(f"*/{sid}.jsonl"))
-        if hits:
-            return hits[0].resolve()
-    proj = claude_project_dir(cwd)
-    files = sorted(proj.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True) if proj.is_dir() else []
-    if files:
-        return files[0].resolve()
-    die("不知道要交接哪一段 Claude 对话：请用 --session 给会话 ID 或 .jsonl 路径。")
-
-
-class AppServer:
-    """codex app-server 的最小 JSON-RPC 客户端（每行一个 JSON）。"""
-
-    def __init__(self, cwd):
-        self.proc = subprocess.Popen([need("codex"), "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, text=True, cwd=cwd, env=child_env())
-        self.q, self.next_id = queue.Queue(), 1
-        threading.Thread(target=self._read, daemon=True).start()
-        self.stderr = []
-        threading.Thread(target=lambda: self.stderr.extend(self.proc.stderr), daemon=True).start()
-
-    def _read(self):
-        for line in self.proc.stdout:
-            line = line.strip()
-            if line:
-                try:
-                    self.q.put(json.loads(line))
-                except json.JSONDecodeError:
-                    pass
-        self.q.put(None)
-
-    def send(self, msg):
-        self.proc.stdin.write(json.dumps(msg) + "\n")
-        self.proc.stdin.flush()
-
-    def request(self, method, params, wait_for=None, timeout=120):
-        rid = self.next_id
-        self.next_id += 1
-        self.send({"id": rid, "method": method, "params": params})
-        got_response, deadline = False, time.time() + timeout
-        while time.time() < deadline:
-            try:
-                msg = self.q.get(timeout=max(0.1, deadline - time.time()))
-            except queue.Empty:
-                break
-            if msg is None:
-                raise RuntimeError("codex app-server 意外退出：" + tail("".join(self.stderr), 500))
-            if "method" in msg and "id" in msg:  # 服务器反过来请求我们（比如要审批）：一律不支持
-                self.send({"id": msg["id"], "error": {"code": -32601, "message": "cross-ai 不处理这个请求"}})
-                continue
-            if msg.get("id") == rid:
-                if "error" in msg:
-                    err = msg["error"]
-                    raise RuntimeError(f"{method} 出错（{err.get('code')}）：{err.get('message')}")
-                got_response = True
-                if not wait_for:
-                    return msg.get("result")
-            elif wait_for and msg.get("method") == wait_for:
-                return msg.get("params")
-            if got_response and not wait_for:
-                return None
-        raise TimeoutError(f"等 {wait_for or method} 超过 {timeout} 秒")
-
-    def close(self):
-        try:
-            self.proc.stdin.close()
-            self.proc.terminate()
-            self.proc.wait(timeout=5)
-        except Exception:
-            self.proc.kill()
-
-
-def cmd_transfer(args):
-    if TARGETS.get(args.to) != "codex":
-        die("目前只有 Codex 提供官方的「导入 Claude Code 对话」接口。交给 Antigravity 或 Claude 请用 ask --context 交接说明。")
-    cwd = resolve_cwd(args.cwd)
-    src = resolve_claude_session(args.session, cwd)
-    codex_home = Path(os.environ.get("CODEX_HOME") or HOME / ".codex")
-    ledger = codex_home / "external_agent_session_imports.json"
-
-    def records():
-        try:
-            return json.loads(ledger.read_text(encoding="utf-8")).get("records") or []
-        except (OSError, json.JSONDecodeError):
-            return []
-    before = len(records())
-    sha = hashlib.sha256(src.read_bytes()).hexdigest()
-    note(f"把 Claude 对话 {src.stem} 导入 Codex……")
-    srv = AppServer(cwd)
-    try:
-        srv.request("initialize", {"clientInfo": {"name": "cross-ai", "title": "cross-ai", "version": VERSION},
-                                   "capabilities": {"experimentalApi": False}}, timeout=60)
-        srv.send({"method": "initialized", "params": {}})
-        params = {"migrationItems": [{
-            "itemType": "SESSIONS", "description": f"Transfer Claude session {src.name}", "cwd": None,
-            "details": {"plugins": [], "sessions": [{"path": str(src), "cwd": cwd, "title": None}],
-                        "mcpServers": [], "hooks": [], "subagents": [], "commands": []}}]}
-        srv.request("externalAgentConfig/import", params, wait_for="externalAgentConfig/import/completed", timeout=180)
-    except RuntimeError as e:
-        if "-32601" in str(e):
-            die("这个版本的 Codex 不支持导入 Claude 对话，先升级：npm i -g @openai/codex@latest")
-        die(f"导入失败：{e}")
-    except TimeoutError as e:
-        die(f"导入没在规定时间内完成：{e}")
-    finally:
-        srv.close()
-    recs = [r for r in records()[before:] if r.get("source_path") == str(src)] or \
-           [r for r in records() if r.get("source_path") == str(src)]
-    match = next((r for r in reversed(recs) if r.get("content_sha256") == sha), recs[-1] if recs else None)
-    if not match or not match.get("imported_thread_id"):
-        die("Codex 说导入完成了，但没记下新对话的 ID。看一下 Codex 的日志。")
-    tid = match["imported_thread_id"]
-    log({"ts": now_iso(), "kind": "transfer", "from": "claude", "to": "codex", "source": str(src), "thread": tid})
-    print(f"已导入 Codex，对话 ID：{tid}")
-    print(f"- Codex 桌面版：对话列表里会出现这段对话，点开接着聊。")
-    print(f"- 命令行：codex resume {tid}")
-    print("导入的是到现在为止的记录；之后在 Claude 这边再聊的内容不会自动跟过去。")
-
-
 # ---------------------------------------------------------------- 后台任务
 
 def start_job(kind, targets, cwd, prompt_text):
@@ -1045,12 +906,7 @@ def main():
     r.add_argument("--json", action="store_true", help="输出 JSON 而不是排好版的文字")
     r.set_defaults(func=cmd_review)
 
-    t = sub.add_parser("transfer", help="把一段 Claude Code 对话整段导入 Codex，在 Codex 里接着聊")
-    t.add_argument("--to", default="codex", help="目前只支持 codex")
-    t.add_argument("--session", help="Claude 会话 ID 或 .jsonl 路径（不写就用当前这段）")
-    t.add_argument("--cwd", help="工作目录（默认当前目录）")
-    t.set_defaults(func=cmd_transfer)
-
+    # transfer 在 xai_transfer.py 里，由 load_extensions 注册
     sub.add_parser("jobs", help="最近的后台任务").set_defaults(func=cmd_jobs)
     s = sub.add_parser("status", help="看后台任务进度")
     s.add_argument("id")
