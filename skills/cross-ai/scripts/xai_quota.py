@@ -795,9 +795,24 @@ def claude_settings_path():
     return p.resolve() if p.is_symlink() else p  # 是链接就改它指向的文件，链接本身留着
 
 
-def statusline_command():
+def statusline_home():
+    """状态栏要写到哪个数据目录：环境变量 CROSS_AI_HOME，没设就看同步钩子用的（ai_sync.py install --home 写进钩子命令的）。
+    和默认的 ~/.cross-ai 一样就返回 None（命令里不用写）。"""
+    home = os.environ.get("CROSS_AI_HOME") or xc.hook_home()
+    if not home:
+        return None
+    home = os.path.abspath(os.path.expanduser(home))
+    return None if os.path.realpath(home) == os.path.realpath(xc.home() / ".cross-ai") else home
+
+
+def statusline_command(home=None):
+    """home：数据目录（和同步钩子同一个；钩子读 <home>/quota/claude.json），写成 /usr/bin/env CROSS_AI_HOME=… 放在最前面。"""
     script = Path(__file__).resolve().parent / "cross_ai.py"
-    return f"{shlex.quote(sys.executable)} -I {shlex.quote(str(script))} statusline"
+    cmd = f"{shlex.quote(sys.executable)} -I {shlex.quote(str(script))} statusline"
+    if home:
+        env = "/usr/bin/env" if os.name != "nt" else "env"
+        return f"{env} {shlex.quote('CROSS_AI_HOME=' + str(home))} {cmd}"
+    return cmd
 
 
 def is_ours(sl):
@@ -839,10 +854,24 @@ def _backup(path):
 
 
 def statusline_install():
+    home = statusline_home()
+    if home:  # 原来的状态栏命令（statusline_chain）也记进那个目录的配置：状态栏是在那边读配置的
+        os.environ["CROSS_AI_HOME"] = home
     path = claude_settings_path()
     data = _read_strict(path, "Claude Code settings")
     cur = data.get("statusLine")
     if is_ours(cur):
+        if cur.get("command") != statusline_command(home):
+            new = dict(cur, command=statusline_command(home))
+            data["statusLine"] = new
+            bak = _backup(path)
+            xc.write_json(path, data, indent=2)
+            print(T(f"Claude Code 的状态栏已经是 cross-ai statusline；已更新命令（数据目录 {home or xc.data_dir()}）：{path}",
+                    f"The Claude Code status line already runs cross-ai statusline; updated its command (data dir "
+                    f"{home or xc.data_dir()}): {path}"))
+            if bak:
+                print(T(f"原文件备份在 {bak}", f"Backup: {bak}"))
+            return
         print(T("Claude Code 的状态栏已经是 cross-ai statusline，不用再装。", "The Claude Code status line already runs cross-ai statusline."))
         return
     updates = {"statusline_prev": cur if cur else None}
@@ -850,12 +879,14 @@ def statusline_install():
     if isinstance(chain, str) and chain.strip():
         updates["statusline_chain"] = chain.strip()
     new = dict(cur) if isinstance(cur, dict) else {}
-    new.update(type="command", command=statusline_command())
+    new.update(type="command", command=statusline_command(home))
     data["statusLine"] = new
     _save_config(updates)  # 先记下原来的命令再改 settings：中途出错也找得回来
     bak = _backup(path)
     xc.write_json(path, data, indent=2)
     print(T(f"已把 Claude Code 的状态栏设成 cross-ai statusline：{path}", f"Claude Code status line set to cross-ai statusline: {path}"))
+    if home:
+        print(T(f"额度记在 {home}（和同步钩子同一个数据目录）", f"Limits are recorded in {home} (the same data dir as the sync hooks)"))
     if bak:
         print(T(f"原文件备份在 {bak}", f"Backup: {bak}"))
     if updates.get("statusline_chain"):
@@ -866,6 +897,9 @@ def statusline_install():
 
 
 def statusline_uninstall():
+    home = statusline_home()
+    if home:  # install 把原来的命令记在这个目录的配置里
+        os.environ["CROSS_AI_HOME"] = home
     path = claude_settings_path()
     data = _read_strict(path, "Claude Code settings")
     cur = data.get("statusLine")

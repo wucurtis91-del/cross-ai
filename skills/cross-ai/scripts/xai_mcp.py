@@ -13,7 +13,8 @@ sync 默认是预演：只打印要跑的命令（环境变量和 header 的值�
 
 - 某家已经有同名的就不动；配置和别家不一样只提示；
 - 各家自带的（Codex 插件目录、.app 包里的）和 config.json 里 mcp_ignore 列出的名字不管；
-- 带明文环境变量 / header 值（或网址带查询参数）的默认跳过，加 --include-env 才同步，值照样不打印；
+- 带明文环境变量 / header 值（或网址带查询参数、参数里像是密钥：--api-key=…、--header 'Authorization: …'、
+  TOKEN=…、网址路径里长得像令牌的一段）的默认跳过，加 --include-env 才同步，值照样不打印；
 - 官方命令表达不了的（设了 cwd、Codex 的自定义 header、Antigravity 的 ${变量}、旧的 SSE 传输等）跳过并说明原因。
 """
 import json
@@ -37,6 +38,17 @@ BUNDLED_MARKERS = ("/.codex/plugins/", ".app/Contents/")  # Codex 插件、ChatG
 PLACEHOLDER_RE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}")
 BEARER_RE = re.compile(r"^Bearer\s+\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
 MASK = "***"
+# 参数里的密钥：这些选项后面的值（--api-key X、--api-key=X、-H 'Authorization: …'），名字像密钥的 KEY=值，
+# Authorization / Bearer 后面的部分，网址路径里长得像令牌的一段
+SECRET_FLAG_RE = re.compile(r"^--?(?:header|headers|token|access[-_]?token|auth|auth[-_]?token|authorization|bearer|"
+                            r"api[-_]?key|apikey|key|secret|client[-_]?secret|password|passwd|pass|pat|cookie|credentials?)$",
+                            re.I)
+SECRET_NAME_RE = re.compile(r"(token|secret|passw(or)?d|passwd|api[-_]?key|apikey|auth|credential|cookie|private[-_]?key)", re.I)
+AUTH_RE = re.compile(r"^((?:proxy-)?authorization\s*:\s*|cookie\s*:\s*|x-[\w-]*(?:key|token)\s*:\s*)(?:(bearer|basic|token)\s+)?(.+)$",
+                     re.I)
+HEADER_RE = re.compile(r"^([A-Za-z0-9][\w-]*\s*:\s*)(?:(bearer|basic|token)\s+)?(.+)$", re.I)
+BEARER_ANY_RE = re.compile(r"^(bearer|basic)\s+(\S.*)$", re.I)
+TOKENISH_RE = re.compile(r"^(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{24,}$")
 
 
 # ---------------------------------------------------------------- 统一的服务器记录
@@ -224,12 +236,95 @@ def _is_literal(value):
     return bool(rest) and rest.lower() != "bearer"
 
 
+def _mask_url(url):
+    """网址里的查询参数整段打码，路径里长得像令牌的段（≥ 24 个字母数字、字母和数字都有）也打码。→ (打码后, [原值])"""
+    secrets = []
+    base, q, query = str(url).partition("?")
+    if q and query:
+        secrets.append(query)
+        query = MASK
+    m = re.match(r"^([A-Za-z][\w+.-]*://[^/]*)(/.*)?$", base)
+    if m and m.group(2):
+        segs = m.group(2).split("/")
+        for i, seg in enumerate(segs):
+            if TOKENISH_RE.match(seg) and _is_literal(seg):
+                secrets.append(seg)
+                segs[i] = MASK
+        base = m.group(1) + "/".join(segs)
+    return base + (("?" + query) if q else ""), secrets
+
+
+def _mask_value(v):
+    """一个敏感值：header 形式（Name: value）留下名字，Bearer / Basic 留下这个词，其余打码。→ (打码后, 原值或 None)"""
+    if not _is_literal(v):
+        return v, None
+    m = HEADER_RE.match(v.strip())
+    if m:
+        head, scheme, val = m.group(1), m.group(2), m.group(3)
+        return (head + (scheme + " " if scheme else "") + MASK, val) if _is_literal(val) else (v, None)
+    m = BEARER_ANY_RE.match(v.strip())
+    if m:
+        return (m.group(1) + " " + MASK, m.group(2)) if _is_literal(m.group(2)) else (v, None)
+    return MASK, v
+
+
+def mask_args(args):
+    """命令行参数里可能是密钥的值打码。→ (打码后的参数列表, [原值])。
+    认：密钥类选项（--api-key、--token、--header/-H、--password……）后面那个参数或 = 后面的部分；
+    名字像密钥的 KEY=值；Authorization: / Bearer 开头的值；xai_common 认得的密钥格式；网址的查询参数和像令牌的路径段。"""
+    out, secrets, take_next = [], [], False
+    for a in args:
+        a = str(a)
+        if take_next:
+            take_next = False
+            shown, raw = _mask_value(a)
+            out.append(shown)
+            if raw:
+                secrets.append(raw)
+            continue
+        flag, eq, val = a.partition("=")
+        if a == "-H" or (a.startswith("-") and SECRET_FLAG_RE.match(flag)):  # -H：curl 式的 header（-h 常是 host，不算）
+            if eq:
+                shown, raw = _mask_value(val)
+                out.append(flag + "=" + shown)
+                if raw:
+                    secrets.append(raw)
+            else:
+                out.append(a)
+                take_next = True
+            continue
+        if eq and not a.startswith("-") and re.match(r"^[A-Za-z_][A-Za-z0-9_.-]*$", flag) and SECRET_NAME_RE.search(flag) \
+                and _is_literal(val):
+            out.append(flag + "=" + MASK)
+            secrets.append(val)
+            continue
+        if AUTH_RE.match(a.strip()) or BEARER_ANY_RE.match(a.strip()):
+            shown, raw = _mask_value(a)
+            out.append(shown)
+            if raw:
+                secrets.append(raw)
+            continue
+        if re.match(r"^[A-Za-z][\w+.-]*://", a):
+            shown, found = _mask_url(a)
+            out.append(shown)
+            secrets += found
+            continue
+        red = xc.redact(a)
+        if red != a:
+            secrets += xc.SECRET_RE.findall(a)
+            red = red.replace(xc.REDACTED, MASK)
+        out.append(red)
+    return out, secrets
+
+
 def literal_keys(rec):
     """带明文值的地方（只给名字，不给值）。"""
     keys = [f"env {k}" for k in rec["env"]]
     keys += [f"header {k}" for k, v in rec["headers"].items() if _is_literal(v)]
-    if rec.get("url") and "?" in rec["url"]:
-        keys.append(T("网址里的查询参数", "URL query"))
+    if rec.get("url") and _mask_url(rec["url"])[1]:
+        keys.append(T("网址里的查询参数或令牌", "URL query or token"))
+    if mask_args(rec["args"])[1]:
+        keys.append(T("参数里的密钥", "secret in args"))
     return keys
 
 
@@ -284,8 +379,9 @@ def build(to, s, mask=False):
     env = {k: val(v) for k, v in s["env"].items()}
     headers = {k: val(v) for k, v in s["headers"].items()}
     url = s["url"]
-    if mask and url and "?" in url:
-        url = url.split("?", 1)[0] + "?" + MASK
+    if mask and url:
+        url = _mask_url(url)[0]
+    s = dict(s, args=mask_args(s["args"])[0]) if mask else s
     if to == "claude":
         cfg = {"type": s["type"]}
         if s["type"] == "stdio":
@@ -346,9 +442,9 @@ def plan(info, targets, only=None, include_env=False):
             skip = why_not(src, to, include_env)
             act = {"to": to, "name": name, "from": src["vendor"], "type": src["type"], "skip": skip}
             if not skip:
-                secrets = [*src["env"].values(), *src["headers"].values()]
-                if src["url"] and "?" in src["url"]:
-                    secrets.append(src["url"].split("?", 1)[1])
+                secrets = [*src["env"].values(), *src["headers"].values(), *mask_args(src["args"])[1]]
+                if src["url"]:
+                    secrets += _mask_url(src["url"])[1]
                 act.update(argv=build(to, src), shown=build(to, src, mask=True), secrets=[x for x in secrets if len(x) >= 4])
             acts.append(act)
     return acts
@@ -377,8 +473,8 @@ def _public(rec):
     if rec is None:
         return None
     url = rec["url"]
-    return {"type": rec["type"], "command": rec["command"], "args": rec["args"], "cwd": rec["cwd"],
-            "url": (url.split("?", 1)[0] + "?" + MASK) if url and "?" in url else url,
+    return {"type": rec["type"], "command": rec["command"], "args": mask_args(rec["args"])[0], "cwd": rec["cwd"],
+            "url": _mask_url(url)[0] if url else url,
             "env_keys": sorted(rec["env"]), "header_keys": sorted(rec["headers"]), "env_vars": rec["env_vars"],
             "enabled": rec["enabled"], "partial": rec["partial"], "literal": bool(literal_keys(rec))}
 
@@ -502,7 +598,8 @@ def register(sub):
     p = sub.add_parser("mcp", help=T("看三家的 MCP 服务器，缺的用官方命令补上", "Compare MCP servers across the three and fill gaps"))
     ms = p.add_subparsers(dest="mcp_cmd", required=True)
     s = ms.add_parser("status", help=T("服务器 × 三家的对照表", "server × tool matrix"))
-    s.add_argument("--json", action="store_true", help=T("输出 JSON（不含环境变量和 header 的值）", "print JSON (no env / header values)"))
+    s.add_argument("--json", action="store_true", help=T("输出 JSON（不含环境变量、header 的值和参数里的密钥）",
+                                                         "print JSON (no env / header values or secrets in args)"))
     s.set_defaults(func=cmd_status)
     s = ms.add_parser("sync", help=T("把缺的补上（默认只预演）", "add missing servers (dry run by default)"))
     s.add_argument("--apply", action="store_true", help=T("真的执行（默认只打印命令）", "run the commands (default: print only)"))

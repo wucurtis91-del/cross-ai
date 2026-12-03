@@ -7,33 +7,32 @@
 #                                --daemon（后台常驻）、--digest（摘要文件）、--home PATH、--python PATH
 # 选项顺序随意。不写 --lang 时沿用 CROSS_AI_LANG 或 config.json 里已有的 lang（都没有就是中文）。
 # Options can come in any order. Without --lang, CROSS_AI_LANG or the lang in config.json is used (default: Chinese).
+# ./install.sh --help 按界面语言打印用法 / prints the usage in the UI language.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 SKILL="$ROOT/skills/cross-ai"
 DATA="${CROSS_AI_HOME:-$HOME/.cross-ai}"
 CONFIG="$DATA/config.json"
+CODEX_DIR="${CODEX_HOME:-$HOME/.codex}"   # 和 cross-ai 自己一样认 CODEX_HOME
 PY="$(command -v python3 || true)"
 [ -n "$PY" ] || { echo "需要 python3（3.9 以上） / python3 (3.9+) is required"; exit 1; }
 
 LANG_OPT=""
+LANG_MISSING=0
+HELP=0
 SYNC=0
 SYNC_ARGS=()
 UNKNOWN=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --lang)
-      [ $# -ge 2 ] || { echo "--lang: en / zh"; exit 1; }
-      LANG_OPT="$2"; shift 2 ;;
+      if [ $# -ge 2 ]; then LANG_OPT="$2"; shift 2; else LANG_MISSING=1; shift; fi ;;
     --lang=*) LANG_OPT="${1#--lang=}"; shift ;;
     --sync) SYNC=1; shift ;;
-    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+    -h|--help) HELP=1; shift ;;
     *) SYNC_ARGS+=("$1"); UNKNOWN="${UNKNOWN:-$1}"; shift ;;
   esac
 done
-case "$LANG_OPT" in
-  ""|en|zh) ;;
-  *) echo "--lang: en / zh（不认识 $LANG_OPT / unknown: ${LANG_OPT}）"; exit 1 ;;
-esac
 
 # 读 / 写 config.json 里的 lang（只改这一个键，别的原样保留；文件坏了就不动它）。
 # 读的时候和 cross-ai 一样：环境变量 CROSS_AI_LANG 优先
@@ -74,8 +73,97 @@ os.replace(tmp, path)
 EOF
 }
 
-LANG_SET="${LANG_OPT:-$(config_lang "$CONFIG")}"
+case "$LANG_OPT" in
+  en|zh) LANG_SET="$LANG_OPT" ;;
+  *) LANG_SET="$(config_lang "$CONFIG")" ;;
+esac
 msg() { if [ "$LANG_SET" = "en" ]; then echo "$2"; else echo "$1"; fi; }
+
+usage() {
+  if [ "$LANG_SET" = "en" ]; then
+    cat <<'EOF'
+Install cross-ai:
+  ./install.sh                 link the skill into Claude Code, Codex and Antigravity, and put the cross-ai command in ~/.local/bin
+  ./install.sh --lang en       English: copy the skill to ~/.cross-ai/skill-en/cross-ai (SKILL.en.md renamed to SKILL.md),
+                               link that copy, and write "lang": "en" to ~/.cross-ai/config.json (--lang zh switches back)
+  ./install.sh --sync [opts]   also register the chat-sync hooks of all three (each config is backed up first); the options go
+                               to ai_sync.py install: --daemon (keep running), --digest (digest files), --home PATH, --python PATH
+Options can come in any order. Without --lang, CROSS_AI_LANG or the lang in config.json is used (default: Chinese).
+An existing cross-ai entry that cross-ai did not create (your own file or folder, or a link to somewhere else) is left alone.
+EOF
+  else
+    cat <<'EOF'
+安装 cross-ai：
+  ./install.sh                 把 skill 链接给 Claude Code、Codex、Antigravity，把 cross-ai 命令放进 ~/.local/bin
+  ./install.sh --lang en       英文版：把 skill 复制到 ~/.cross-ai/skill-en/cross-ai（SKILL.en.md 改名 SKILL.md），
+                               链接这份副本，并在 ~/.cross-ai/config.json 里写 "lang": "en"（--lang zh 换回中文）
+  ./install.sh --sync [选项]   另外注册三家的对话同步钩子（改各家配置前会先备份）；选项原样交给 ai_sync.py install：
+                               --daemon（后台常驻）、--digest（摘要文件）、--home PATH、--python PATH
+选项顺序随意。不写 --lang 时沿用 CROSS_AI_LANG 或 config.json 里已有的 lang（都没有就是中文）。
+已经有的、不是 cross-ai 建的同名文件、文件夹或指向别处的链接，原样留着不动。
+EOF
+  fi
+}
+
+if [ "$HELP" = 1 ]; then
+  usage
+  exit 0
+fi
+if [ "$LANG_MISSING" = 1 ] || { [ -n "$LANG_OPT" ] && [ "$LANG_OPT" != en ] && [ "$LANG_OPT" != zh ]; }; then
+  msg "--lang 只能是 en 或 zh${LANG_OPT:+（不认识 ${LANG_OPT}）}" "--lang must be en or zh${LANG_OPT:+ (unknown: $LANG_OPT)}"
+  exit 1
+fi
+
+# 某个位置（skill 链接、~/.local/bin/cross-ai）现在是什么，决定能不能换成新链接：
+#   missing  没有，直接建
+#   same     已经（直接或经过别的链接）指向要链的那份，不用动
+#   ours     cross-ai 以前建的链接（指向这个仓库里的那份或英文副本），或者指向一份已经不在了的 cross-ai，可以换
+#   foreign  指向别处的链接（比如用户自己的共享文件夹），不动
+#   file     真实的文件或文件夹，不动
+link_state() {
+  "$PY" -I - "$@" <<'EOF'
+import os, sys
+path, want, ours = sys.argv[1], sys.argv[2], sys.argv[3:]
+def norm(p):  # 只解析上级目录：/tmp 和 /private/tmp 算一样，经过别人的链接再指过来的不算
+    p = os.path.abspath(p)
+    return os.path.join(os.path.realpath(os.path.dirname(p)), os.path.basename(p))
+def tail(p):
+    return os.path.normpath(p).split(os.sep)[-2:]
+if not os.path.lexists(path):
+    print("missing")
+elif not os.path.islink(path):
+    print("file")
+else:
+    target = os.path.join(os.path.dirname(path), os.readlink(path))
+    alive = os.path.exists(path)
+    if alive and os.path.realpath(path) == os.path.realpath(want):
+        print("same")
+    elif norm(target) in {norm(o) for o in ours} or (not alive and tail(target) in [tail(o) for o in ours]):
+        print("ours")
+    else:
+        print("foreign")
+EOF
+}
+
+# 把 $1 链接到 $2（$3… 是 cross-ai 自己建过的链接可能指向的地方）；不是 cross-ai 建的东西原样留着
+place_link() {
+  local path="$1" want="$2" st
+  shift 2
+  st="$(link_state "$path" "$want" "$@")"
+  case "$st" in
+    same)
+      msg "已链接 ${path}（原来就指向这份）" "Already linked: $path" ;;
+    missing|ours)
+      ln -sfn "$want" "$path"
+      msg "已链接 $path" "Linked $path" ;;
+    foreign)
+      msg "跳过 ${path}：它是指向 $(readlink "$path") 的链接，不是 cross-ai 建的，没有改动（要换成这份，先自己删掉它再装）" \
+          "Skipped $path: it links to $(readlink "$path"), which cross-ai did not set up; left unchanged (delete it yourself and install again to use this copy)" ;;
+    *)
+      msg "跳过 ${path}：已经有同名的真实文件或文件夹，请自己确认后删掉再装" \
+          "Skipped $path: a real file or folder with that name exists; check it, delete it, then install again" ;;
+  esac
+}
 
 if [ -n "$UNKNOWN" ] && [ "$SYNC" != 1 ]; then
   msg "不认识的选项：${UNKNOWN}（ai_sync 的选项要和 --sync 一起写）" "Unknown option: $UNKNOWN (ai_sync options go with --sync)"
@@ -124,22 +212,15 @@ $CONFIGS
 EOF2
 fi
 
-for dir in "$HOME/.claude/skills" "$HOME/.codex/skills" "$HOME/.gemini/config/skills"; do
+for dir in "$HOME/.claude/skills" "$CODEX_DIR/skills" "$HOME/.gemini/config/skills"; do
   [ -d "$(dirname "$dir")" ] || continue          # 没装这一家就跳过
   mkdir -p "$dir"
-  if [ -e "$dir/cross-ai" ] && [ ! -L "$dir/cross-ai" ]; then
-    msg "跳过 $dir/cross-ai：已经有同名的真实文件夹，请自己确认后删掉再装" \
-        "Skipped $dir/cross-ai: a real folder with that name exists; check it, delete it, then install again"
-    continue
-  fi
-  ln -sfn "$LINK_TO" "$dir/cross-ai"
-  msg "已链接 $dir/cross-ai" "Linked $dir/cross-ai"
+  place_link "$dir/cross-ai" "$LINK_TO" "$SKILL" "$DATA/skill-en/cross-ai"
 done
 
 mkdir -p "$HOME/.local/bin"
 chmod +x "$SKILL/scripts/cross_ai.py" "$ROOT/sync/ai_sync.py"
-ln -sfn "$SKILL/scripts/cross_ai.py" "$HOME/.local/bin/cross-ai"
-msg "已安装命令 ~/.local/bin/cross-ai" "Installed the command ~/.local/bin/cross-ai"
+place_link "$HOME/.local/bin/cross-ai" "$SKILL/scripts/cross_ai.py" "$SKILL/scripts/cross_ai.py"
 case ":$PATH:" in
   *":$HOME/.local/bin:"*) ;;
   *) msg "提示：~/.local/bin 不在 PATH 里，把 export PATH=\"\$HOME/.local/bin:\$PATH\" 加进 shell 配置" \

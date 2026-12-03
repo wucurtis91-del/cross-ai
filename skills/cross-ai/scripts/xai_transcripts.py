@@ -11,9 +11,12 @@ kind 写 "Claude" / "Codex" / "Antigravity"，也接受 claude / codex / agy / a
 
 listing = {kind, id, path, mtime, size, title, meta}
     title 是不用解析记录就知道的标题（桌面版元数据 / 状态库），可能是空字符串；meta 是各家的原始元数据。
-session = {kind, id, path, mtime, title, cwd, branch, start, end, automated, resume, meta, turns}
+session = {kind, id, path, mtime, title, cwd, branch, start, end, automated, resume, meta, turns, started}
     start / end：第一个 / 最后一个回合的时间（ISO 字符串，可能为空）；automated：定时任务或别的 AI
-    通过 cross-ai 调过来的，不是用户亲自聊的；resume：接着聊的命令（Antigravity 为 None）。
+    通过 cross-ai 调过来的，不是用户亲自聊的；resume：接着聊的命令（Antigravity 为 None）；
+    started：False 表示这段对话还没开始（刚打开、一句话都没说的 Codex 对话只有 session_meta 这类设置记录），
+    这时 turns 为空不是解析出了问题。
+    标题和正文一样隐去了密钥。
 turn = {role: "user" | "assistant", ts, text, tools: [tool]}
     按记录里的先后顺序；相邻的回合可能同一角色，助手回合可能只有工具没有文字。text 已隐去密钥。
 tool = {name, summary, summary_en, paths: [..], command: str | None, todos: [{text, status}] | None, shown: bool}
@@ -77,8 +80,19 @@ def _squash(s):
 
 
 def _one_line(s, limit):
-    s = _squash(s)
+    """先隐去密钥再截短：截短后的半个密钥匹配不上，会漏出去。"""
+    s = _squash(xc.redact(str(s or "")))
     return s if len(s) <= limit else s[: limit - 1] + "…"
+
+
+def _head(s, n=120):
+    """工具说明里的一小段：先隐去密钥，再压空白、截短。"""
+    return _squash(xc.redact(str(s or "")))[:n]
+
+
+def _title(raw):
+    """各家元数据里的标题：隐去密钥（标题常常就是第一句话），去掉落单的代理字符。"""
+    return xc.redact(str(raw or "")).strip()
 
 
 def _tool(name, summary, paths=(), command=None, todos=None, shown=True):
@@ -165,7 +179,7 @@ def is_automated(title, first_line):
     line = SLASH_CMD_RE.sub("", (first_line or "").strip())  # 「/plan [cross-ai] …」这类前面带斜杠命令的
     if TRANSFER_NOTE_RE.match(line):
         return False
-    prefixes = tuple(xc.load_config().get("scheduled_title_prefixes") or ())
+    prefixes = tuple(xc.cfg_strings(xc.load_config(), "scheduled_title_prefixes"))  # 写成一个字符串也认
     return line.startswith(AUTOMATED_FIRST_LINE) or (bool(prefixes) and (title or "").startswith(prefixes))
 
 
@@ -296,14 +310,30 @@ def claude_desktop_meta():
     for p in root.glob("*/*/local_*.json") if root.is_dir() else []:
         d = xc.read_json(p)
         if isinstance(d, dict) and d.get("cliSessionId"):
-            meta[d["cliSessionId"]] = {"title": d.get("title") or "", "cwd": d.get("cwd") or "",
+            meta[d["cliSessionId"]] = {"title": _title(d.get("title")), "cwd": d.get("cwd") or "",
                                        "is_scheduled": bool(d.get("isScheduledTask"))}
     return meta
+
+
+TRANSIENT_SUFFIX = ".cross-ai-transient"
+
+
+def transient_marker(path):
+    """cross-ai transfer 临时放进 ~/.claude/projects 给 Codex 导入的记录，旁边有这个标记文件（导入完连同标记一起删掉）。"""
+    path = Path(path)
+    return path.with_name("." + path.stem + TRANSIENT_SUFFIX)
+
+
+def is_transient(path):
+    """临时记录（有标记），或者文件已经不在了：同步不该把它当成用户的对话导出。"""
+    return transient_marker(path).exists() or not Path(path).exists()
 
 
 def _list_claude():
     ui, root = claude_desktop_meta(), claude_projects()
     for p in root.glob("*/*.jsonl") if root.is_dir() else []:
+        if transient_marker(p).exists():
+            continue
         meta = ui.get(p.stem, {})
         s = _listing("Claude", p.stem, p, meta.get("title") or "", meta)
         if s:
@@ -317,7 +347,7 @@ CLAUDE_SHELL_TOOLS = ("Bash", "PowerShell")
 def _claude_tool(c):
     name = c.get("name")
     inp = c.get("input") if isinstance(c.get("input"), dict) else {}
-    desc = re.sub(r"\s+", " ", str(inp.get("description") or inp.get("file_path") or inp.get("query") or "")).strip()
+    desc = _head(inp.get("description") or inp.get("file_path") or inp.get("query") or "")
     key = CLAUDE_EDIT_TOOLS.get(name)
     paths = [inp.get(key)] if key and isinstance(inp.get(key), str) else []
     command = inp.get("command") if name in CLAUDE_SHELL_TOOLS and isinstance(inp.get("command"), str) else None
@@ -326,7 +356,7 @@ def _claude_tool(c):
         todos = todos_from(inp.get("todos"))
     elif str(name).lower().endswith("update_plan"):
         todos = todos_from(next((inp[k] for k in ("items", "plan", "todos") if isinstance(inp.get(k), list)), None))
-    return _tool(name, f"{name}：{desc[:120]}", paths, command, todos)
+    return _tool(name, f"{name}：{desc}", paths, command, todos)
 
 
 def _claude_segments(content, role):
@@ -359,7 +389,7 @@ def _parse_claude(path, meta):
                 continue
             t = d.get("type")
             if t == "custom-title":
-                title = d.get("customTitle") or title
+                title = _title(d.get("customTitle")) or title
             if t not in ("user", "assistant") or d.get("isSidechain") or d.get("isMeta"):
                 continue
             ts = d.get("timestamp") or ""
@@ -375,7 +405,7 @@ def _parse_claude(path, meta):
     rows = transcript_rows(turns)
     first_user = next((b for r, _, b in rows if r == "user"), "")
     first_line = first_user.splitlines()[0] if first_user else ""
-    title = title or meta.get("title") or first_line[:40]
+    title = title or _title(meta.get("title")) or first_line[:40]
     sid = Path(path).stem
     return {"id": sid, "title": title, "cwd": meta.get("cwd") or cwd or "", "branch": branch, "start": first_ts,
             "end": last_ts, "automated": bool(meta.get("is_scheduled")) or is_automated(title, first_line),
@@ -387,6 +417,9 @@ def _parse_claude(path, meta):
 CODEX_INJECT_RE = re.compile(r"<(environment_context|user_instructions|app-context|recommended_plugins|turn_aborted)>.*?</\1>", re.S)
 CODEX_FILES_RE = re.compile(r"# Files mentioned by the user:\s*(.*?)^## My request(?: for Codex)?:[ \t]*\n?", re.S | re.M)
 HEARTBEAT = "[自动化定时触发"
+# 对话开始之前就有的记录：新开一个对话、还没说话时 rollout 里只有这些
+CODEX_SETUP_TYPES = ("session_meta", "realtime_item")
+CODEX_SETUP_EVENTS = ("thread_settings_applied", "session_configured")
 UUID_RE = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
 
 
@@ -455,7 +488,7 @@ def _codex_item_tool(item):
     if t == "CommandExecution":
         cmd = item.get("command")
         last = cmd[-1] if isinstance(cmd, list) and cmd else cmd
-        return _tool("shell", "shell：" + _squash(last)[:120], command=_shell_command(cmd))
+        return _tool("shell", "shell：" + _head(last), command=_shell_command(cmd))
     if t == "McpToolCall":
         name = f"{item.get('appName') or item.get('server') or 'mcp'}.{item.get('tool') or ''}"
         return _tool(name, name)
@@ -523,7 +556,7 @@ def _list_codex():
         p = next((c for c in cands if str(c) not in ("", ".") and c.is_file()), None)
         if p:
             meta["id"] = tid
-            s = _listing("Codex", tid, p, (meta.get("name") or meta.get("title") or "").strip(), meta)
+            s = _listing("Codex", tid, p, _title(meta.get("name") or meta.get("title")), meta)
             if s:
                 yield s
 
@@ -531,7 +564,9 @@ def _list_codex():
 def _parse_codex(path, meta):
     tid = meta.get("id") or _id_from_path("Codex", path)
     new, legacy, cwd, branch = [], [], meta.get("cwd") or "", meta.get("git_branch") or ""
-    for line in read_rollout(path).splitlines():
+    started = False  # 有没有设置之外的记录（刚打开、还没说话的对话只有 session_meta 和 thread_settings_applied 这类）
+    # 只按 \n 分行：str.splitlines 还会在 U+2028 / U+2029 / U+0085 处断开，Codex（serde_json）写 JSON 时不转义它们
+    for line in read_rollout(path).split("\n"):
         try:
             d = json.loads(line)
         except json.JSONDecodeError:
@@ -541,6 +576,8 @@ def _parse_codex(path, meta):
         typ, p, ts = d.get("type"), d.get("payload") or {}, d.get("timestamp") or ""
         if not isinstance(p, dict):
             continue
+        if not (typ in CODEX_SETUP_TYPES or (typ == "event_msg" and p.get("type") in CODEX_SETUP_EVENTS)):
+            started = True
         if typ == "session_meta":
             cwd = cwd or p.get("cwd") or ""
             git = p.get("git") if isinstance(p.get("git"), dict) else {}
@@ -583,13 +620,13 @@ def _parse_codex(path, meta):
     rows = transcript_rows(turns)
     users = [b for r, _, b in rows if r == "user"]
     first_line = (users[0].strip().splitlines() or [""])[0] if users else ""
-    raw_title = (meta.get("name") or meta.get("title") or "").strip()
+    raw_title = _title(meta.get("name") or meta.get("title"))
     title = raw_title.splitlines()[0][:60] if raw_title else first_line[:40]
     source = str(meta.get("source") or "")
     automated = source == "exec" or (bool(users) and users[-1].startswith(HEARTBEAT)) or is_automated(title, first_line)
     return {"id": tid, "title": title, "cwd": cwd, "branch": branch, "start": _first_visible_ts(turns),
             "end": turns[-1]["ts"] if turns else "", "automated": automated, "resume": f"codex resume {tid}",
-            "turns": turns}
+            "turns": turns, "started": started}
 
 
 def _rollout_cwd(path):
@@ -627,9 +664,42 @@ def agy_summaries(root):
     return {r["conversation_id"]: r for r in rows if r.get("conversation_id")}
 
 
+AGY_LOGS = ".system_generated/logs"
+AGY_TRANSCRIPT, AGY_TRANSCRIPT_FULL = "transcript.jsonl", "transcript_full.jsonl"
+
+
 def _agy_transcripts(root):
+    """每段对话一个记录文件：有 transcript_full.jsonl 用它，没有用 transcript.jsonl。
+    transcript.jsonl 里超过约 4 KB 的正文只留头尾各约 2 KB，中间换成 <truncated N bytes>（那一行另有 truncated_fields）；
+    transcript_full.jsonl 是同样的记录、不截断。"""
     brain = Path(root) / "brain"
-    return list(brain.glob("*/.system_generated/logs/transcript.jsonl")) if brain.is_dir() else []
+    if not brain.is_dir():
+        return []
+    out = []
+    for logs in brain.glob(f"*/{AGY_LOGS}"):
+        full, short = logs / AGY_TRANSCRIPT_FULL, logs / AGY_TRANSCRIPT
+        p = full if full.is_file() else short if short.is_file() else None
+        if p:
+            out.append(p)
+    return out
+
+
+def agy_transcript_files(root):
+    """两种记录文件都算上（sync 判断有没有变化、健康检查用）。"""
+    brain = Path(root) / "brain"
+    if not brain.is_dir():
+        return []
+    return [p for name in (AGY_TRANSCRIPT, AGY_TRANSCRIPT_FULL) for p in brain.glob(f"*/{AGY_LOGS}/{name}")]
+
+
+def agy_full_transcript(path):
+    """给的是 transcript.jsonl、旁边又有不截断的 transcript_full.jsonl 时，读后者。"""
+    path = Path(path)
+    if path.name == AGY_TRANSCRIPT:
+        full = path.with_name(AGY_TRANSCRIPT_FULL)
+        if full.is_file():
+            return full
+    return path
 
 
 def _list_agy():
@@ -641,7 +711,11 @@ def _list_agy():
             meta = dict(summaries.get(cid, {}), id=cid, app=app)
             if meta.get("parent_conversation_id") or (meta.get("nesting_depth") or 0) > 0:
                 continue
-            s = _listing("Antigravity", cid, p, (meta.get("title") or "").strip(), meta)
+            s = _listing("Antigravity", cid, p, _title(meta.get("title")), meta)
+            if s and p.name == AGY_TRANSCRIPT_FULL:  # 两个文件哪个变了都算变了
+                with contextlib.suppress(OSError):
+                    st = p.with_name(AGY_TRANSCRIPT).stat()
+                    s.update(mtime=max(s["mtime"], st.st_mtime), size=s["size"] + st.st_size)
             if s and (cid not in seen or s["mtime"] > seen[cid]["mtime"]):
                 seen[cid] = s
     return list(seen.values())
@@ -673,7 +747,7 @@ def _agy_tool(tc):
         command = a["Command"]
     if re.search(r"todo|step|plan|task", str(name), re.I):
         todos = todos_from(next((a[k] for k in AG_TODO_KEYS if isinstance(a.get(k), list)), None))
-    return _tool(name, f"{name}：" + _squash(s)[:120], paths, command, todos)
+    return _tool(name, f"{name}：" + _head(s), paths, command, todos)
 
 
 def workspace_path(uris):
@@ -692,7 +766,7 @@ def workspace_path(uris):
 def _parse_agy(path, meta):
     cid = meta.get("id") or Path(path).parent.parent.parent.name
     turns = []
-    with open(path, encoding="utf-8", errors="ignore") as fh:
+    with open(agy_full_transcript(path), encoding="utf-8", errors="ignore") as fh:
         for line in fh:
             try:
                 d = json.loads(line)
@@ -717,7 +791,7 @@ def _parse_agy(path, meta):
     rows = transcript_rows(turns)
     first_user = next((b for r, _, b in rows if r == "user"), "")
     first_line = first_user.splitlines()[0] if first_user else ""
-    title = (meta.get("title") or "").strip() or first_line[:40]
+    title = _title(meta.get("title")) or first_line[:40]
     return {"id": cid, "title": title, "cwd": workspace_path(meta.get("workspace_uris")), "branch": "",
             "start": _first_visible_ts(turns), "end": turns[-1]["ts"] if turns else "",
             "automated": is_automated(title, first_line), "resume": None, "turns": turns}
@@ -743,7 +817,7 @@ def source_files():
     paths += codex_rollouts()
     dbs = [codex_state_db()]
     for root, _ in agy_roots():
-        paths += _agy_transcripts(root)
+        paths += agy_transcript_files(root)
         dbs.append(root / "conversation_summaries.db")
     for db in filter(None, dbs):
         paths += [p for p in (db, db.with_name(db.name + "-wal")) if p.exists()]
@@ -755,7 +829,7 @@ def _id_from_path(kind, path):
     if kind == "Codex":
         m = UUID_RE.search(path.name)
         return m.group(1) if m else path.stem.split(".")[0]
-    if kind == "Antigravity" and path.name == "transcript.jsonl" and len(path.parents) >= 3:
+    if kind == "Antigravity" and path.name in (AGY_TRANSCRIPT, AGY_TRANSCRIPT_FULL) and len(path.parents) >= 3:
         return path.parents[2].name
     return path.stem
 
@@ -769,8 +843,9 @@ def find_session(kind, ref):
     p = Path(ref).expanduser()
     if ("/" in ref or ref.endswith((".jsonl", ".zst"))) and p.is_file():
         real = os.path.realpath(p)
+        same = {real, os.path.realpath(agy_full_transcript(p))} if kind == "Antigravity" else {real}
         for s in list_sessions(kind):
-            if os.path.realpath(s["path"]) == real:
+            if os.path.realpath(s["path"]) in same:
                 return s
         return _listing(kind, _id_from_path(kind, p), p.resolve())
     sessions = list_sessions(kind)
@@ -834,4 +909,5 @@ def parse_session(kind, src, meta=None):
         mtime = listing.get("mtime") or 0
     return {"kind": kind, "id": s["id"], "path": str(path), "mtime": mtime, "title": s["title"], "cwd": s["cwd"],
             "branch": s["branch"] or "", "start": s["start"] or "", "end": s["end"] or "",
-            "automated": bool(s["automated"]), "resume": s["resume"], "meta": meta, "turns": s["turns"]}
+            "automated": bool(s["automated"]), "resume": s["resume"], "meta": meta, "turns": s["turns"],
+            "started": bool(s.get("started", True))}

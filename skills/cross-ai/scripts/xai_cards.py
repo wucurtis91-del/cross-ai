@@ -264,7 +264,7 @@ def build_card(session, transcript=None):
                   for x in todos or [] if x.get("status") != "completed"]
     return {
         "kind": session.get("kind") or "", "id": session.get("id") or "",
-        "title": _cut(session.get("title"), TITLE_MAX), "cwd": cwd, "branch": "" if session.get("branch") == "HEAD" else session.get("branch") or "",
+        "title": _cut(xc.redact(session.get("title")), TITLE_MAX), "cwd": cwd, "branch": "" if session.get("branch") == "HEAD" else session.get("branch") or "",
         "updated": _updated(session), "goal": _cut(users[gi], GOAL_MAX) if users else "",
         "latest_ask": _cut(users[-1], ASK_MAX) if len(users) - 1 > gi else "",
         "status": _cut(status, STATUS_MAX), "files": files[-FILES_MAX:], "files_more": max(0, len(files) - FILES_MAX),

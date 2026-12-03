@@ -4,6 +4,7 @@
                       [--dry-run] [--confirm-cost]
 
 - Claude Code → Codex：Codex 官方 app-server 的「导入 Claude Code 对话」（externalAgentConfig/import，SESSIONS）。
+  记录里有疑似密钥时，先做一份隐去了密钥的副本（临时放进 ~/.claude/projects），导入副本，导入完就删掉。
 - Codex / Antigravity → Claude Code：照 Claude Code 自己的记录格式，在 ~/.claude/projects/<项目文件夹>/<新 ID>.jsonl
   写一段新会话，用 claude --resume 接着聊。工具调用压成一行摘要写进助手的话里，不伪造工具调用。
 - Antigravity → Codex：先合成同样的 Claude Code 记录，临时放进 ~/.claude/projects（Codex 只认那里的会话），
@@ -244,7 +245,7 @@ def _local_date(ts):
 def note_head(session):
     """转交说明的开头一句。sync 靠「[cross-ai] 从 X 转来的对话」认出这是用户自己的对话（X 不能带空格）。"""
     src, sid = session["kind"], session["id"]
-    title = _cut(session.get("title"), 60)
+    title = _cut(xc.redact(session.get("title")), 60)
     date = _local_date(session.get("start") or session.get("end"))
     if xc.lang() == "en":
         return f"{MARK} Transferred from {src} ({date}, original session {sid}" + (f", \"{title}\"" if title else "") + ")."
@@ -400,7 +401,7 @@ def synthesize(session, cwd, version=None):
     """-> (sid, jsonl 文本, 统计)。不写文件。大小按估算裁剪；估少了就按超出的量收紧再算一遍。"""
     sid = str(uuid.uuid4())
     card = card_message(session, handoff_card(session))
-    title = (session.get("title") or "").strip()
+    title = xc.redact(session.get("title")).strip()
     title = T(f"{_cut(title, 60)}（转自 {session['kind']}）", f"{_cut(title, 60)} (from {session['kind']})") if title else ""
     real = os.path.realpath(cwd)  # Claude Code 用的是 getcwd() 给的真实路径
     budget = CAP_BYTES
@@ -546,13 +547,63 @@ def codex_import(src, cwd, title=None):
 
 def _summary_line(session):
     users = sum(t["role"] == "user" for t in session["turns"])
-    return T(f"{session['kind']} 会话 {session['id']}「{_cut(session.get('title'), 40)}」，{len(session['turns'])} 段（用户 {users}）",
-             f"{session['kind']} session {session['id']} \"{_cut(session.get('title'), 40)}\", {len(session['turns'])} turns ({users} from the user)")
+    title = _cut(xc.redact(session.get("title")), 40)
+    return T(f"{session['kind']} 会话 {session['id']}「{title}」，{len(session['turns'])} 段（用户 {users}）",
+             f"{session['kind']} session {session['id']} \"{title}\", {len(session['turns'])} turns ({users} from the user)")
 
 
 def _after_note(src):
     return T(f"转过去的是到现在为止的记录；之后在 {APPS[src]} 这边再聊的不会自动跟过去。",
              f"This copies the conversation so far; anything said later in {APPS[src]} will not follow.")
+
+
+def _redact_json(v):
+    """JSON 值里所有字符串隐去密钥（键名不动）。"""
+    if isinstance(v, str):
+        return xc.redact(v)
+    if isinstance(v, list):
+        return [_redact_json(x) for x in v]
+    if isinstance(v, dict):
+        return {k: _redact_json(x) for k, x in v.items()}
+    return v
+
+
+def redacted_claude_copy(path):
+    """Claude Code 记录里有疑似密钥时，返回隐去了密钥的全文（逐行解析、只改字符串的值，格式照旧是 JSONL）；
+    没有密钥返回 None（直接导入原文件）。解析不了的行原样隐去后保留。"""
+    raw = Path(path).read_text(encoding="utf-8", errors="replace")
+    if not xc.SECRET_RE.search(raw):
+        return None
+    out = []
+    for line in raw.split("\n"):
+        if not line.strip():
+            continue
+        try:
+            out.append(json.dumps(_redact_json(json.loads(line)), ensure_ascii=False, separators=(",", ":")))
+        except ValueError:
+            out.append(xc.redact(line))
+    return "\n".join(out) + "\n"
+
+
+@contextlib.contextmanager
+def transient_claude_session(cwd, text, sid=None):
+    """把一份 Claude Code 记录临时放进 ~/.claude/projects（Codex 只导入那里的会话），用完连同新建的空文件夹一起删掉。
+    旁边先放一个标记文件、最后才删：同步（ai_sync）这段时间里看到这份记录也不会把它当成用户的对话导出。"""
+    proj = claude_project_dir(cwd)
+    made = [d for d in (proj, proj.parent, proj.parent.parent) if not d.exists()]  # 删的时候把新建的空文件夹也删掉
+    f = proj / f"{sid or uuid.uuid4()}.jsonl"
+    marker = xt.transient_marker(f)
+    try:
+        write_atomic(marker, "cross-ai transfer: temporary copy for the Codex import\n")
+        write_atomic(f, text)
+        yield f
+    finally:
+        for x in (f, marker):  # 先删记录，再删标记
+            with contextlib.suppress(OSError):
+                x.unlink()
+        for d in made:
+            with contextlib.suppress(OSError):
+                d.rmdir()
 
 
 def to_codex(src, listing, session, cwd, args):
@@ -563,7 +614,13 @@ def to_codex(src, listing, session, cwd, args):
                     f"(dry run) Would import {_summary_line(session)} into Codex, working directory {cwd}."))
             return
         note(T(f"把 Claude 对话 {path.stem} 导入 Codex……", f"Importing Claude session {path.stem} into Codex…"))
-        tid = codex_import(path, cwd)
+        clean = redacted_claude_copy(path)
+        if clean is None:
+            tid = codex_import(path, cwd)
+        else:  # 有疑似密钥：导入隐去了密钥的副本，原记录不动
+            note(T("记录里有疑似密钥，导入的是隐去了密钥的副本。", "The transcript contains likely secrets; importing a redacted copy."))
+            with transient_claude_session(cwd, clean) as f:
+                tid = codex_import(f, cwd)
         source = str(path)
     else:  # Antigravity：先合成 Claude Code 格式，再走官方导入
         sid, text, stats = synthesize(session, cwd)
@@ -576,18 +633,8 @@ def to_codex(src, listing, session, cwd, args):
         note(T(f"把 Antigravity 对话 {session['id']} 转成 Claude Code 格式，导入 Codex……",
                f"Converting Antigravity conversation {session['id']} and importing it into Codex…"))
         # Codex 只导入它在 ~/.claude/projects 里找得到的会话：临时放进去，导入完（成不成都）删掉
-        proj = claude_project_dir(cwd)
-        made = [d for d in (proj, proj.parent, proj.parent.parent) if not d.exists()]  # 删的时候把新建的空文件夹也删掉
-        f = proj / f"{sid}.jsonl"
-        try:
-            write_atomic(f, text)
+        with transient_claude_session(cwd, text, sid) as f:
             tid = codex_import(f, cwd)
-        finally:
-            with contextlib.suppress(OSError):
-                f.unlink()
-            for d in made:
-                with contextlib.suppress(OSError):
-                    d.rmdir()
         source = session["path"]
     xc.log_event({"ts": xc.now_iso(), "kind": "transfer", "from": src, "to": "codex", "source": source, "thread": tid})
     print(T(f"已导入 Codex，对话 ID：{tid}", f"Imported into Codex, thread ID: {tid}"))
@@ -626,7 +673,7 @@ def transcript_markdown(session):
     items = items_of(session)
     tools_dropped, turns_dropped = fit(items, CAP_BYTES)
     en = xc.lang() == "en"
-    head = [f"# {session.get('title') or session['id']}", "",
+    head = [f"# {xc.redact(session.get('title')) or session['id']}", "",
             (f"- Source: {session['kind']} session {session['id']}" if en else f"- 来源：{session['kind']} 会话 {session['id']}"),
             (f"- Working directory: {session.get('cwd') or '?'}" if en else f"- 工作目录：{session.get('cwd') or '?'}"),
             (f"- Time: {session.get('start')} – {session.get('end')}" if en else f"- 时间：{session.get('start')} – {session.get('end')}")]

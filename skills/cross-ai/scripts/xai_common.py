@@ -87,16 +87,67 @@ def read_json(path, default=None):
 
 
 def write_json(path, data, indent=1):
-    """原子写入：先写同目录的临时文件再改名，读的一方不会读到半个文件。"""
+    """原子写入：先写同目录的临时文件再改名，读的一方不会读到半个文件。
+    用户的配置文件也用它写，所以：目标是符号链接就改它指向的文件（链接本身留着）；原文件的权限照搬
+    （~/.claude/settings.json 里常有令牌，是 0600，不能被改成 0644）。"""
     path = Path(path)
+    if path.is_symlink():
+        path = Path(os.path.realpath(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=indent), encoding="utf-8")
+        # errors="replace"：记录里偶尔有落单的 UTF-16 代理字符（截断的 emoji），别让整个文件写不出来
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=indent), encoding="utf-8", errors="replace")
+        if path.exists():
+            with contextlib.suppress(OSError):
+                shutil.copymode(path, tmp)
         os.replace(tmp, path)
     finally:
         with contextlib.suppress(OSError):
             tmp.unlink()
+
+
+def read_json_strict(path):
+    """读用户的配置文件：不存在或是空的返回 {}；是 JSON 对象返回它（{} 也算合法）；
+    读不了、不是合法 JSON、或不是对象返回 None（调用方别覆盖它）。"""
+    path = Path(path)
+    try:
+        if not path.exists():
+            return {}
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    if not text.strip():
+        return {}
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def cfg_int(cfg, key, default, lo=None, hi=None):
+    """配置里的整数：写错了（"three"、2.5e400、列表……）就用 default，再夹在 [lo, hi] 里。0 是合法值。"""
+    v = cfg.get(key) if isinstance(cfg, dict) else None
+    if v is None or isinstance(v, bool):
+        return default
+    try:
+        n = int(v)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if lo is not None:
+        n = max(lo, n)
+    if hi is not None:
+        n = min(hi, n)
+    return n
+
+
+def cfg_strings(cfg, key):
+    """配置里的字符串列表：一个字符串也认（当成只有一项），别的类型的项跳过。"""
+    v = cfg.get(key) if isinstance(cfg, dict) else None
+    if isinstance(v, str):
+        return [v] if v.strip() else []
+    return [x for x in v if isinstance(x, str) and x.strip()] if isinstance(v, list) else []
 
 
 def load_config():
@@ -109,7 +160,8 @@ def load_config():
 
 def lang():
     """界面语言：环境变量 CROSS_AI_LANG 优先，其次 config.json 的 lang，默认 zh。"""
-    v = (os.environ.get("CROSS_AI_LANG") or load_config().get("lang") or "zh").strip().lower()
+    v = os.environ.get("CROSS_AI_LANG") or load_config().get("lang") or "zh"
+    v = v.strip().lower() if isinstance(v, str) else ""  # config 里写错类型（1、["en"]）当没写
     return "en" if v.startswith("en") else "zh"
 
 
@@ -155,15 +207,25 @@ def scrub(text):
     return SECRET_RE.subn(redacted_mark(), text or "")
 
 
+def fix_surrogates(text):
+    """落单的 UTF-16 代理字符（JSON 里的 "\\ud83d"，截断 emoji 时会有）换成 ?，否则这段文字写不进 UTF-8 文件。"""
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "replace").decode("utf-8")
+
+
 def redact(text):
-    """同 scrub，只要新文本。"""
-    return SECRET_RE.sub(REDACTED, text or "")
+    """同 scrub，只要新文本（顺带去掉落单的代理字符）。"""
+    return SECRET_RE.sub(REDACTED, fix_surrogates(text or ""))
 
 
 # ---------------------------------------------------------------- 提示、外部命令
 
 MARK = "[cross-ai]"  # 发给对方的提示都以它开头；同步脚本据此认出「这不是用户亲自聊的」
 DEPTH_ENV = "CROSS_AI_DEPTH"  # 被 cross-ai 调起的子进程里 ≥ 1：不能再转调别家，钩子也不注入
+JOB_ENV = "CROSS_AI_JOB"  # 后台任务的工作进程里设上：ask / review 照常在前台跑，不再开新的后台任务
 # Claude 桌面版 / Agent SDK 给子进程注入的变量：会让子进程里的 claude 走宿主的认证或极简模式，
 # 里面还有宿主的会话令牌，不该带给别家。
 HOST_ENV_RE = re.compile(r"^(CLAUDECODE|CLAUDE_CODE_\w+|CLAUDE_AGENT_SDK_\w+|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_PREVIEW_\w+)$")
@@ -228,6 +290,7 @@ def child_env():
             env.pop(k)
     if inside_claude_host:
         env.pop("ANTHROPIC_BASE_URL", None)  # 桌面版的本地转发地址，子进程用不了
+    env.pop(JOB_ENV, None)
     env[DEPTH_ENV] = str(int(os.environ.get(DEPTH_ENV) or 0) + 1)
     local = str(home() / ".local/bin")
     if local not in env.get("PATH", "").split(os.pathsep):
@@ -370,14 +433,35 @@ def kill_tree(pid, pgid=None):
 
 # ---------------------------------------------------------------- 文件锁
 
-STALE_LOCK_SECONDS = 120  # 没有 fcntl 时，锁文件超过这么久没更新就当是崩溃留下的
+STALE_LOCK_SECONDS = 120  # 没有 fcntl 时：锁文件里没写进程号（刚建好、还没写）又超过这么久，才当是崩溃留下的
+
+
+def _lock_owner(lock):
+    """锁文件里记的进程号；读不出返回 None。"""
+    try:
+        return int(lock.read_text(encoding="ascii").strip() or "x")
+    except (OSError, ValueError):
+        return None
+
+
+def _stale(lock):
+    """没有 fcntl 时，锁文件是不是没人用了：记的进程已经不在了；没记进程号的，超过 STALE_LOCK_SECONDS 才算。
+    不看修改时间判断「拿锁的进程还在不在」：长时间的同步不会去刷新它，按时间算会被别人中途抢走。"""
+    pid = _lock_owner(lock)
+    if pid is not None:
+        return pid != os.getpid() and not pid_alive(pid)
+    try:
+        return time.time() - lock.stat().st_mtime > STALE_LOCK_SECONDS
+    except OSError:
+        return False
 
 
 @contextlib.contextmanager
 def locked(path, wait=0.0):
     """互斥锁。`with locked(p, wait=0.5) as ok:` —— ok 为 False 表示等了 wait 秒还没拿到，调用方自己决定跳过。
 
-    有 fcntl（macOS / Linux）用 flock，进程退出自动释放；没有就用 O_EXCL 建锁文件，尽力而为。
+    有 fcntl（macOS / Linux）用 flock，进程退出自动释放；没有就用 O_EXCL 建锁文件、写进自己的进程号，
+    别人发现那个进程已经不在了才接手（Windows 等，实验性）。
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -405,14 +489,18 @@ def locked(path, wait=0.0):
     ok = False
     while True:
         try:
-            os.close(os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, str(os.getpid()).encode("ascii"))
+            finally:
+                os.close(fd)
             ok = True
             break
         except FileExistsError:
-            with contextlib.suppress(OSError):
-                if time.time() - lock.stat().st_mtime > STALE_LOCK_SECONDS:
+            if _stale(lock):
+                with contextlib.suppress(OSError):
                     lock.unlink()
-                    continue
+                continue
             if time.monotonic() >= deadline:
                 break
             time.sleep(0.05)
@@ -423,4 +511,44 @@ def locked(path, wait=0.0):
     finally:
         if ok:
             with contextlib.suppress(OSError):
-                lock.unlink()
+                if _lock_owner(lock) in (None, os.getpid()):
+                    lock.unlink()
+
+
+# ---------------------------------------------------------------- 同步钩子用的数据目录
+
+HOOK_MARK_RE = re.compile(r"ai_sync\.py[\"']?\s+hook\s")  # cross-ai 装的同步钩子命令
+
+
+def hook_files():
+    """三家放钩子的文件：Claude Code、Codex、Antigravity。"""
+    return [home() / ".claude" / "settings.json", codex_home() / "hooks.json", home() / ".gemini" / "config" / "hooks.json"]
+
+
+def _commands(node):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == "command" and isinstance(v, str):
+                yield v
+            else:
+                yield from _commands(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _commands(v)
+
+
+def hook_home():
+    """装好的同步钩子命令里写的数据目录（ai_sync.py install --home 写进去的 CROSS_AI_HOME=…）；没有返回 None。
+    状态栏、uninstall、check 用它和钩子对上同一个目录。"""
+    for f in hook_files():
+        for cmd in _commands(read_json(f)):
+            if not HOOK_MARK_RE.search(cmd):
+                continue
+            try:
+                words = shlex.split(cmd)
+            except ValueError:
+                continue
+            for w in words:
+                if w.startswith("CROSS_AI_HOME=") and len(w) > len("CROSS_AI_HOME="):
+                    return w.split("=", 1)[1]
+    return None

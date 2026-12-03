@@ -208,7 +208,7 @@ class McpCliTest(unittest.TestCase):
         p = self.run_xai("mcp", "sync", check=0)
         self.assertIn("Codex  with-cwd：设了工作目录", p.stdout)
         self.assertIn("Codex  hdr：codex mcp add 只能设", p.stdout)
-        self.assertIn("Codex  query：带明文值（网址里的查询参数）", p.stdout)
+        self.assertIn("Codex  query：带明文值（网址里的查询参数或令牌）", p.stdout)
         self.assertIn("Codex  bad.name：Codex 的服务器名只能有", p.stdout)
         self.assertIn("agy mcp add bad.name x", p.stdout)
         p = self.run_xai("mcp", "sync", "--include-env", "--only", "query", "--to", "agy", check=0)

@@ -36,6 +36,7 @@ import argparse
 import contextlib
 import fnmatch
 import glob
+import hashlib
 import json
 import os
 import plistlib
@@ -65,7 +66,7 @@ def set_data_home(path=None):
     """数据目录（$CROSS_AI_HOME，默认 ~/.cross-ai）下的各个路径。导入时算一次；
     install / uninstall --home 换目录时再调一次（同时设上环境变量，之后的配置、额度缓存也跟着走）。"""
     global BASE, CHATS, RECENT_MD, HANDOFF_MD, CARDS, SYNC_DIR, CARD_DATA, STATE, FP_FILE, HOOK_WM, HEALTH_SEEN, LOCK
-    global CFG, INJECT_MAX
+    global HOOK_LOCK, BG_PID, CFG, INJECT_MAX
     if path:
         os.environ["CROSS_AI_HOME"] = str(path)
     BASE = xc.data_dir()
@@ -79,16 +80,18 @@ def set_data_home(path=None):
     FP_FILE = SYNC_DIR / "fingerprints.json"
     HOOK_WM = SYNC_DIR / "hook_watermarks.json"
     HEALTH_SEEN = SYNC_DIR / "health_notified.json"
-    LOCK = SYNC_DIR / "lock"
+    LOCK = SYNC_DIR / "lock"  # 同步一轮（可能好几秒）
+    HOOK_LOCK = SYNC_DIR / "hook.lock"  # 钩子读写水位（一下子），不和同步共用，同步再久也不挡钩子
+    BG_PID = SYNC_DIR / "background.pid"  # 钩子交给后台的 ai_sync.py once
     CFG = xc.load_config()
-    INJECT_MAX = int(CFG.get("inject_max_items") or 3)
+    INJECT_MAX = xc.cfg_int(CFG, "inject_max_items", 3, 0, 20)  # 写错类型不出错；0 = 不附别家的对话
 
 
 set_data_home()
 
 KINDS = xt.KINDS
 DIRS = {"Claude": "claude", "Codex": "codex", "Antigravity": "antigravity"}
-EXPORT_V = 1
+EXPORT_V = 2  # 导出改了就加一，下次同步全部重新导出（2：标题也隐去密钥——标题常常就是第一句话）
 CARD_V = 2  # 交接卡格式改了就加一，下次同步会重新生成（2：不列临时文件，命令里的家目录按引号处理）
 HOOK_CARDS, HOOK_CARD_BUDGET, HOOK_CARD_MIN = 2, 2500, 300  # 钩子最多附 2 张卡，合计不超过 2500 字
 HOOK_MEMORIES = 3  # 钩子最多附几条别家新增的记忆
@@ -105,16 +108,30 @@ QUOTA_REFRESH_EVERY = 600  # watch 里最多每 10 分钟刷新一次额度缓�
 # 只缺交接卡（比如刚从 v0.1 升级）的旧会话，钩子和 watch 每次最多花这么多秒补，补不完下次接着补，
 # 免得第一次同步太久、被各家的钩子超时打断后从头再来
 CARD_BACKFILL_SECONDS = 1.5
+# 钩子里的同步（各家钩子有超时：Claude / Codex 15 秒、Antigravity 10 秒）：解析一共最多花这么多秒，
+# 比 HOOK_MAX_BYTES 大的记录和 .zst 压缩记录不在钩子里解析（几百 MB 的记录要十几秒、上 GB 内存）；
+# 没做完的交给后台的 ai_sync.py once（已经有一个在跑就不再开）
+HOOK_SYNC_SECONDS = 3.0
+HOOK_MAX_BYTES = 16 * 1024 * 1024
+STATE_SAVE_SECONDS = 2.0  # 同步途中每隔这么久存一次 state：进程被打断（钩子超时）时已经做的不白做
+FAILED_RETRY_SECONDS = 3600  # 解析 / 导出失败的会话，文件没变时隔多久再试
+AGY_TURN_GAP = 600  # Antigravity：同一句 lastUserInput 隔这么久没再出现，就当是新的一轮（用户又说了一遍同样的话）
 read_json, write_json, redact, T = xc.read_json, xc.write_json, xc.redact, xc.T
 
 
 def log(msg):
-    print(f"[{datetime.now():%H:%M:%S}] {msg}", file=sys.stderr)
+    line = f"[{datetime.now():%H:%M:%S}] {msg}"
+    try:
+        print(line, file=sys.stderr)
+    except (UnicodeEncodeError, ValueError, OSError):  # stderr 不是 UTF-8（或已关）：钩子不能因为写日志出错
+        with contextlib.suppress(Exception):
+            print(line.encode("ascii", "backslashreplace").decode("ascii"), file=sys.stderr)
 
 
 def write_if_changed(path: Path, text: str) -> bool:
     """内容变了才写；先写同目录的临时文件再改名，别的进程（各家读规则目录、钩子读 RECENT.md）不会读到半个文件。"""
     path.parent.mkdir(parents=True, exist_ok=True)
+    text = xc.fix_surrogates(text)
     if path.exists() and path.read_text(encoding="utf-8", errors="ignore") == text:
         return False
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -138,11 +155,12 @@ def write_transcript(kind, sid, title, start, rows, meta_lines):
     out_dir = CHATS / DIRS[kind]
     tail = sid.replace("-", "")[-8:]
     safe = re.sub(r'[\\/:*?"<>|\s]+', "_", title).strip("_")[:50] or "chat"
-    out = out_dir / f"{start}_{safe}_{tail}.md"
+    out = out_dir / xc.fix_surrogates(f"{start}_{safe}_{tail}.md")
     out_dir.mkdir(parents=True, exist_ok=True)
     for old in out_dir.glob(f"*_{tail}.md"):
         if old != out:
-            old.unlink()
+            with contextlib.suppress(FileNotFoundError):  # 另一个同步刚删掉
+                old.unlink()
     who = {"user": "用户", "assistant": kind}
     lines = [f"# {title}", ""] + [f"- {m}" for m in meta_lines] + [""]
     for role, ts, body in rows:
@@ -166,7 +184,8 @@ def write_card(kind, file, card):
                        (card_json_path(kind, file), json.dumps(card, ensure_ascii=False, indent=1))):
         for old in path.parent.glob(f"*_{tail}{path.suffix}") if path.parent.is_dir() else []:
             if old != path:
-                old.unlink()
+                with contextlib.suppress(FileNotFoundError):
+                    old.unlink()
         if path.suffix == ".json":
             if read_json(path, None) != card:
                 write_json(path, card)
@@ -224,8 +243,7 @@ def native_files(kind):
         return list(root.glob("*/*.jsonl")) if root.is_dir() else []
     if kind == "Codex":
         return xt.codex_rollouts()
-    return [p for root, _ in xt.agy_roots() if (root / "brain").is_dir()
-            for p in (root / "brain").glob("*/.system_generated/logs/transcript.jsonl")]
+    return [p for root, _ in xt.agy_roots() for p in xt.agy_transcript_files(root)]
 
 
 def _newest_mtime(paths):
@@ -236,9 +254,11 @@ def _newest_mtime(paths):
     return best
 
 
-def check_health(kind, state, listing, outcomes, list_error=None):
+def check_health(kind, state, listing, outcomes, list_error=None, skipped=()):
     """看这一家最新的记录读得出来没有，结果写进 state["health"][kind]（没问题就删掉）。
-    outcomes：这一轮解析过的会话 {id: 回合数 或 错误文字}；没在里面的是没变化、上次读成功了的。"""
+    outcomes：这一轮看过的会话 {id: 回合数、错误文字，或 None（还没开始的空对话，不算问题）}；
+    没在里面的是没变化、上次读成功了的。skipped：这一轮没顾上看的（钩子里的大文件、超时）——最新的是它的话，
+    健康状态照旧，不清也不报。"""
     now = time.time()
     since = now - HEALTH_DAYS * 86400
     problem = None  # (reason, error, path)；reason 决定给人看的说法，error 是原始错误
@@ -257,6 +277,8 @@ def check_health(kind, state, listing, outcomes, list_error=None):
             if s["size"] >= HEALTH_MIN_BYTES:
                 cand = s
                 break
+        if cand and cand["id"] in skipped:
+            return
         res = outcomes.get(cand["id"]) if cand else None
         if isinstance(res, str):
             problem = ("parse_error", res, cand["path"])
@@ -272,10 +294,14 @@ def check_health(kind, state, listing, outcomes, list_error=None):
         state.pop("health", None)
 
 
-def sync_kind(kind, state, deadline=None):
-    """同步一家；返回 (导出了几个, 还有没有没补完的交接卡)。deadline：补交接卡的截止时间（monotonic），None 不限。"""
+def sync_kind(kind, state, deadline=None, budget_end=None, max_bytes=None, progress=None):
+    """同步一家；返回 (导出了几个, 还有没做完的（缺卡片 / 超时）, 有留给后台的（大文件、压缩记录）)。
+    deadline：补交接卡的截止时间（monotonic），None 不限；budget_end：这一轮解析的总截止时间（钩子里用），None 不限；
+    max_bytes：比这大的记录和 .zst 压缩记录这一轮不解析（钩子里用）；progress：每导出一个调用一次（定期存 state）。
+    解析或导出失败的、没有用户发言的会话记进 state["unexported"]，文件没变就不再反复解析（失败的隔一小时再试）。"""
     seen = state.setdefault(kind, {})
-    changed, outcomes, list_error, pending = 0, {}, None, False
+    unexported = state.setdefault("unexported", {}).setdefault(kind, {})
+    changed, outcomes, list_error, pending, deferred, skipped = 0, {}, None, False, False, set()
     try:
         listing = xt.list_sessions(kind)
     except Exception as e:  # 列表都出错了：照旧写 INDEX，记下健康问题
@@ -288,39 +314,70 @@ def sync_kind(kind, state, deadline=None):
                  and cur.get("src_title", title) == title and (CHATS / DIRS[kind] / cur.get("file", "?")).exists())
         if fresh and cur.get("cv") == CARD_V and card_json_path(kind, cur["file"]).exists():
             continue
-        if fresh and deadline is not None and time.monotonic() > deadline:  # 只缺卡片：下次再补
-            pending = True
+        bad = unexported.get(sid)
+        if (not fresh and bad and bad.get("mtime") == src["mtime"] and bad.get("size") == src["size"]
+                and bad.get("v") == EXPORT_V and (bad.get("empty") or time.time() - bad.get("at", 0) < FAILED_RETRY_SECONDS)):
+            outcomes[sid] = None if bad.get("empty") else bad.get("error")  # 上次的结果照旧算进健康检查
+            continue
+        now = time.monotonic()
+        if (fresh and deadline is not None and now > deadline) or (budget_end is not None and now > budget_end):
+            pending = True  # 下次再做
+            skipped.add(sid)
+            continue
+        if max_bytes is not None and (src["size"] > max_bytes or str(src["path"]).endswith(".zst")):
+            deferred = True  # 留给后台
+            skipped.add(sid)
             continue
         try:
             s = xt.parse_session(kind, src)
         except Exception as e:  # 一个会话坏了不影响别的
             log(T(f"{kind} 会话 {sid[:8]} 解析失败：{e!r}", f"{kind} session {sid[:8]}: parse failed: {e!r}"))
             outcomes[sid] = repr(e)
+            unexported[sid] = {"mtime": src["mtime"], "size": src["size"], "v": EXPORT_V, "error": repr(e)[:300], "at": time.time()}
             continue
-        outcomes[sid] = len(s["turns"])
+        if kind == "Claude" and xt.is_transient(src["path"]):  # transfer 临时放进来给 Codex 导入的（或已经删了）
+            continue
+        outcomes[sid] = len(s["turns"]) if s.get("started", True) else None
         try:
             info = export(kind, src, s)
         except Exception as e:
             log(T(f"{kind} 会话 {sid[:8]} 导出失败：{e!r}", f"{kind} session {sid[:8]}: export failed: {e!r}"))
+            outcomes[sid] = repr(e)
+            unexported[sid] = {"mtime": src["mtime"], "size": src["size"], "v": EXPORT_V, "error": repr(e)[:300], "at": time.time()}
             continue
         if info:
             info.update(mtime=src["mtime"], size=src["size"], v=EXPORT_V, src_title=title)
             seen[sid] = info
+            unexported.pop(sid, None)
             changed += 1
+            if progress:
+                progress()
+        else:  # 还没有用户发言（空对话、只有系统内容）：文件变了再看
+            unexported[sid] = {"mtime": src["mtime"], "size": src["size"], "v": EXPORT_V, "empty": True}
+    if listing or list_error is None:  # 会话已经不在的，不再记着
+        ids = {x["id"] for x in listing}
+        for sid in [k for k in unexported if k not in ids]:
+            unexported.pop(sid)
+    if not unexported:
+        state["unexported"].pop(kind, None)
+        if not state["unexported"]:
+            state.pop("unexported")
     idx = [f"# {kind} 对话记录", "", "按最近活跃时间倒序。标「自动」的是定时任务或别的 AI 调过来的。", ""]
     for _, v in sorted(seen.items(), key=lambda kv: kv[1].get("mtime", 0), reverse=True):
         if (CHATS / DIRS[kind] / v["file"]).exists():
             when = datetime.fromtimestamp(v.get("mtime", 0)).strftime("%Y-%m-%d %H:%M")
             idx.append(f"- {when} {'（自动）' if v.get('is_scheduled') else ''}[{v['title']}]({v['file']})")
     write_if_changed(CHATS / DIRS[kind] / "INDEX.md", "\n".join(idx) + "\n")
-    check_health(kind, state, listing, outcomes, list_error)
-    return changed, pending
+    check_health(kind, state, listing, outcomes, list_error, skipped)
+    return changed, pending, deferred
 
 
-def entries(state, kinds, interactive=True):
-    out = [(k, v) for k in kinds for v in state.get(k, {}).values()
-           if bool(v.get("is_scheduled")) != interactive and (CHATS / DIRS[k] / v.get("file", "?")).exists()]
-    return sorted(out, key=lambda kv: kv[1].get("mtime", 0), reverse=True)
+def entries(state, kinds, interactive=True, with_ids=False):
+    """state 里这几家导出了的会话，最近活跃的在前：[(kind, 信息)]；with_ids 时 [(kind, 会话 ID, 信息)]。"""
+    out = [(k, sid, v) for k in kinds for sid, v in (state.get(k) or {}).items()
+           if isinstance(v, dict) and bool(v.get("is_scheduled")) != interactive and (CHATS / DIRS[k] / v.get("file", "?")).exists()]
+    out.sort(key=lambda x: x[2].get("mtime", 0), reverse=True)
+    return out if with_ids else [(k, v) for k, _, v in out]
 
 
 ENTRY_LABELS = {"zh": ("用户最后说：", "助手最后回：", "完整记录：", "（{}）"),
@@ -336,7 +393,7 @@ def format_entries(items, path_prefix, lang=None):
     lines = []
     for kind, v in items:
         when = datetime.fromtimestamp(v.get("mtime", 0)).strftime("%m-%d %H:%M")
-        ws = (v.get("cwd") or "").replace(str(HOME), "~")
+        ws = xcards._tilde(v.get("cwd") or "")
         ws = ("…" + ws[-45:]) if len(ws) > 50 else ws
         lines.append(f"- [{kind} {when}] {mark(v['title'])}" + (paren.format(ws) if ws else ""))
         if v.get("last_user"):
@@ -359,7 +416,7 @@ def health_lines(state, bullet=""):
     """state 里记下的健康问题 -> 一家一行提示（没有问题返回 []）。"""
     out = []
     for kind, h in sorted((state.get("health") or {}).items()):
-        path = (h.get("path") or "").replace(str(HOME), "~")
+        path = xcards._tilde(h.get("path") or "")
         zh, en = HEALTH_REASONS.get(h.get("reason"), ("出错", "error"))
         err = f"{T(zh, en)}{T('：', ': ')}{h.get('error')}" if h.get("reason") in ("parse_error", "list_error") else T(zh, en)
         out.append(bullet + T(
@@ -429,8 +486,8 @@ def memory_globs():
     cfg = xc.load_config().get("memory_globs")
     for key, globs in (cfg.items() if isinstance(cfg, dict) else []):
         kind = MEMORY_KEYS.get(str(key).strip().lower())
-        if kind:
-            out[kind] = [globs] if isinstance(globs, str) else [str(g) for g in globs or [] if g]
+        if kind and (isinstance(globs, (str, list)) or globs is None):  # 写错类型（数字、对象）的那家照用默认
+            out[kind] = xc.cfg_strings({"g": globs}, "g")
     return out
 
 
@@ -464,10 +521,10 @@ def memory_summary(path):
             desc = next((l.split(":", 1)[1].strip().strip("\"'") for l in lines[1:end]
                          if re.match(r"^description\s*:", l)), "")
             if desc:
-                return redact(snippet(desc, MEMORY_LINE_MAX))
+                return snippet(redact(desc), MEMORY_LINE_MAX)  # 先隐去再截短：截掉一半的密钥认不出来
             lines = lines[end + 1:]
     first = next((x for x in (l.strip().lstrip("#").strip() for l in lines) if x), "")
-    return redact(snippet(first, MEMORY_LINE_MAX))
+    return snippet(redact(first), MEMORY_LINE_MAX)
 
 
 def recent_memories(kinds, since, limit=None):
@@ -637,28 +694,45 @@ def remove_digests():
 # ---------------------------------------------------------------- 同步一轮
 
 def fingerprint():
-    """记录文件和记忆文件的个数、总大小、最新修改时间；外加 48 小时内的记忆有几条（过了 48 小时要从 RECENT.md 里拿掉）。"""
+    """记录文件和记忆文件的个数、总大小、最新修改时间；外加 48 小时内的记忆有几条（过了 48 小时要从 RECENT.md 里拿掉）
+    和界面语言（换了语言，交接卡、HANDOFF.md、摘要文件要重写）。"""
     n, size, mt = 0, 0, 0.0
     for p in xt.source_files():
         with contextlib.suppress(OSError):
             st = p.stat()
             n, size, mt = n + 1, size + st.st_size, max(mt, st.st_mtime)
     mn, msize, mmt, recent = 0, 0, 0.0, 0
-    cutoff, globs = time.time() - MEMORY_RECENT_HOURS * 3600, memory_globs()
+    try:
+        cutoff, globs = time.time() - MEMORY_RECENT_HOURS * 3600, memory_globs()
+        for kind in KINDS:
+            for p in memory_files(kind, globs):
+                with contextlib.suppress(OSError):
+                    st = p.stat()
+                    mn, msize, mmt, recent = mn + 1, msize + st.st_size, max(mmt, st.st_mtime), recent + (st.st_mtime > cutoff)
+    except Exception as e:  # 记忆的配置写坏了：记录照样同步
+        log(T(f"找记忆文件出错：{e!r}", f"Listing memory files failed: {e!r}"))
+    return [n, size, round(mt, 6), mn, msize, round(mmt, 6), recent, xc.lang()]
+
+
+def rerender_cards(state):
+    """界面语言换了：已有的交接卡按新语言重写（从 sync/cards/ 里的 JSON 渲染，不用重新解析记录）。"""
     for kind in KINDS:
-        for p in memory_files(kind, globs):
-            with contextlib.suppress(OSError):
-                st = p.stat()
-                mn, msize, mmt, recent = mn + 1, msize + st.st_size, max(mmt, st.st_mtime), recent + (st.st_mtime > cutoff)
-    return [n, size, round(mt, 6), mn, msize, round(mmt, 6), recent]
+        for v in (state.get(kind) or {}).values():
+            card = load_card(kind, v.get("file") or "?") if isinstance(v, dict) else None
+            if card:
+                with contextlib.suppress(Exception):
+                    write_if_changed(card_md_path(kind, v["file"]), xcards.render_card(card) + "\n")
 
 
 def locked(wait=0.0):
     return xc.locked(LOCK, wait)
 
 
-def sync_once(wait=0.5, force=False, backfill=CARD_BACKFILL_SECONDS):
-    """backfill：这一轮最多花几秒补旧会话缺的交接卡（None 不限）。没补完时不记指纹，下一轮接着补。"""
+def sync_once(wait=0.5, force=False, backfill=CARD_BACKFILL_SECONDS, budget=None, max_bytes=None):
+    """backfill：这一轮最多花几秒补旧会话缺的交接卡（None 不限）；budget：这一轮解析一共最多花几秒（钩子里用，None 不限）；
+    max_bytes：比这大的记录和 .zst 压缩记录这一轮不解析（钩子里用）。
+    没做完（cards_pending：缺卡片或超时；deferred：有留给后台的）时不记指纹，下一轮接着做。
+    途中每隔 STATE_SAVE_SECONDS 秒存一次 state：被打断（钩子超时、安装时第一次同步太久）也不用从头再来。"""
     with locked(wait) as ok:
         if not ok:
             return {"skipped": T("另一个同步正在跑", "another sync is running")}
@@ -667,14 +741,28 @@ def sync_once(wait=0.5, force=False, backfill=CARD_BACKFILL_SECONDS):
         if not force and fp == read_json(FP_FILE, []) and all(p.exists() for p in outputs):
             return {"changed": False}
         state = read_json(STATE)
-        deadline = None if backfill is None else time.monotonic() + backfill
-        out = {k: sync_kind(k, state, deadline) for k in KINDS}
-        res = {k: n for k, (n, _) in out.items()}
-        pending = any(p for _, p in out.values())
+        state = state if isinstance(state, dict) else {}
+        if state.get("lang", "zh") != xc.lang():
+            rerender_cards(state)
+        state["lang"] = xc.lang()
+        t0 = time.monotonic()
+        deadline = None if backfill is None else t0 + backfill
+        budget_end = None if budget is None else t0 + budget
+        saved = [t0]
+
+        def progress():
+            if time.monotonic() - saved[0] >= STATE_SAVE_SECONDS:
+                write_json(STATE, state)
+                saved[0] = time.monotonic()
+        out = {k: sync_kind(k, state, deadline, budget_end, max_bytes, progress) for k in KINDS}
+        res = {k: n for k, (n, _, _) in out.items()}
+        pending = any(p for _, p, _ in out.values())
+        deferred = any(d for _, _, d in out.values())
         build_recent(state)
         write_json(STATE, state)
-        write_json(FP_FILE, [] if pending else fp)
+        write_json(FP_FILE, [] if pending or deferred else fp)
         return {"changed": True, **res, **({"cards_pending": True} if pending else {}),
+                **({"deferred": True} if deferred else {}),
                 **({"health": state["health"]} if state.get("health") else {})}
 
 
@@ -683,26 +771,62 @@ def sync_once(wait=0.5, force=False, backfill=CARD_BACKFILL_SECONDS):
 PEERS = {"claude": ["Codex", "Antigravity"], "codex": ["Claude", "Antigravity"], "agy": ["Claude", "Codex"]}
 
 
+def _input_hash(text):
+    """Antigravity 的 lastUserInput 只记哈希：原文可能很长（贴进来的日志），也不该在水位文件里留一份。"""
+    return hashlib.sha1(str(text).encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
 def peer_updates(host, key, last_input=None):
-    """返回要附上的背景文字；没有新动态返回空字符串，同一轮里重复触发返回 None。"""
+    """返回要附上的背景文字；没有新动态返回空字符串，同一轮里重复触发（或拿不到水位锁）返回 None。
+
+    水位（sync/hook_watermarks.json，每段对话一条）：base 是第一次触发时往前 30 分钟，done 记着已经附过的
+    每段别家对话 / 每条记忆的修改时间。只附「比 base 新、又比上次附的时候新」的——按读到的 state 记，不按现在的时间，
+    所以这次同步被跳过（state 还旧）、之后才同步进来的动态下一次照样会附上。
+    水位用单独的锁（HOOK_LOCK，只拿一下子），和可能跑好几秒的同步不共用；拿不到就这次什么都不附。"""
     now = time.time()
-    with locked(0.5) as ok:
-        wms = read_json(HOOK_WM) if ok else {}
-        prev = wms.get(key) or {}
-        if last_input and prev.get("last_input") == last_input:  # 同一轮里重复触发
+    with xc.locked(HOOK_LOCK, 1.0) as ok:
+        if not ok:
             return None
-        wm = float(prev.get("ts") or now - 1800)
-        if ok:
-            wms[key] = {"ts": now, **({"last_input": last_input} if last_input else {})}
-            cutoff = now - 30 * 86400
-            write_json(HOOK_WM, {k: v for k, v in wms.items() if float(v.get("ts") or 0) > cutoff})
-    state = read_json(STATE)
-    items = [(k, v) for k, v in entries(state, PEERS[host]) if v.get("mtime", 0) > wm][:INJECT_MAX]
-    mems = recent_memories(PEERS[host], wm, limit=HOOK_MEMORIES)
+        wms = read_json(HOOK_WM)
+        wms = wms if isinstance(wms, dict) else {}
+        prev = wms.get(key) if isinstance(wms.get(key), dict) else {}
+        h = _input_hash(last_input) if last_input else None
+        if h and prev.get("input") == h and now - float(prev.get("seen") or 0) < AGY_TURN_GAP:  # 同一轮里重复触发
+            wms[key] = dict(prev, seen=now, ts=now)
+            write_json(HOOK_WM, wms)
+            return None
+        try:
+            base = float(prev.get("base") or prev.get("ts") or now - 1800)  # 旧版只记了 ts：它就是当时的水位
+        except (TypeError, ValueError):
+            base = now - 1800
+        done = prev.get("done") if isinstance(prev.get("done"), dict) else {}
+
+        def new(ref, mtime):
+            try:
+                return mtime > base and mtime > float(done.get(ref) or 0)
+            except (TypeError, ValueError):
+                return mtime > base
+        state = read_json(STATE)
+        items = [(k, sid, v) for k, sid, v in entries(state, PEERS[host], with_ids=True)
+                 if new(f"{k}:{sid}", float(v.get("mtime") or 0))]
+        mems = [m for m in recent_memories(PEERS[host], base) if new("m:" + str(m["path"]), m["mtime"])]
+        for k, sid, v in items:  # 超出条数没附的也算附过了（RECENT.md 里有）
+            done[f"{k}:{sid}"] = float(v.get("mtime") or 0)
+        for m in mems:
+            done["m:" + str(m["path"])] = m["mtime"]
+        if len(done) > 400:  # 别无限长：只留最新的 300 条，base 提到丢掉的里面最新的那条
+            keep = sorted(done.items(), key=lambda kv: float(kv[1] or 0), reverse=True)
+            base = max(base, float(keep[300][1] or 0))
+            done = dict(keep[:300])
+        wms[key] = {"ts": now, "base": base, "done": done, **({"input": h, "seen": now} if h else {})}
+        cutoff = now - 30 * 86400
+        write_json(HOOK_WM, {k: v for k, v in wms.items() if isinstance(v, dict) and float(v.get("ts") or 0) > cutoff})
+    items = [(k, v) for k, _, v in items][:INJECT_MAX]
+    mems = mems[:HOOK_MEMORIES]
     if not items and not mems:
         return ""
     names = " / ".join(PEERS[host])
-    recent = RECENT_MD.as_posix().replace(str(HOME), "~")
+    recent = xcards._tilde(RECENT_MD.as_posix())
     what = T("对话和新增的记忆" if items and mems else "对话" if items else "新增的记忆",
              f"conversations in {names}, and these memories were saved there" if items and mems
              else f"conversations in {names}" if items else f"new memories saved in {names}")
@@ -714,10 +838,23 @@ def peer_updates(host, key, last_input=None):
     return head + "\n\n" + "\n\n".join(blocks)
 
 
+def end_of_turn(key):
+    """Antigravity 的 Stop：这一轮结束了，忘掉这一轮的 lastUserInput（下一轮哪怕说的是同一句话，也照常附新动态）。"""
+    with xc.locked(HOOK_LOCK, 1.0) as ok:
+        if not ok:
+            return
+        wms = read_json(HOOK_WM)
+        prev = wms.get(key) if isinstance(wms, dict) and isinstance(wms.get(key), dict) else None
+        if prev and "input" in prev:
+            prev.pop("input", None)
+            prev.pop("seen", None)
+            write_json(HOOK_WM, wms)
+
+
 def peer_blocks(items):
     """每段对话一块：前 HOOK_CARDS 段用交接卡（合计不超过 HOOK_CARD_BUDGET 字），其余的、以及没有卡的照旧几行摘要。"""
     out, budget, cards = [], HOOK_CARD_BUDGET, 0
-    prefix = str(CHATS).replace(str(HOME), "~") + "/"
+    prefix = xcards._tilde(CHATS) + "/"
     for kind, v in items:
         card = load_card(kind, v["file"]) if cards < HOOK_CARDS else None
         room = min(xcards.CARD_LIMIT, budget)
@@ -738,7 +875,7 @@ def health_note():
     if not health:
         return ""
     today = datetime.now().strftime("%Y-%m-%d")
-    with locked(0.5) as ok:
+    with xc.locked(HOOK_LOCK, 1.0) as ok:
         if not ok:
             return ""
         seen = read_json(HEALTH_SEEN)
@@ -798,13 +935,46 @@ def hook_message(host, key, last_input=None):
     return "\n\n".join(p for p in parts if p)
 
 
+def hook_sync():
+    """钩子里的同步：有时间上限（HOOK_SYNC_SECONDS），大记录（HOOK_MAX_BYTES 以上）和 .zst 压缩记录不在这里解析；
+    没做完的交给后台的 ai_sync.py once。返回 sync_once 的结果。"""
+    res = sync_once(wait=0.8, budget=HOOK_SYNC_SECONDS, max_bytes=HOOK_MAX_BYTES)
+    if res.get("cards_pending") or res.get("deferred"):
+        spawn_background_sync()
+    return res
+
+
+def spawn_background_sync():
+    """开一个后台的 ai_sync.py once（脱离钩子进程，不等它）；上一个还在跑就不开。返回开了没有。"""
+    try:
+        pid = int(BG_PID.read_text().strip() or 0)
+    except (OSError, ValueError):
+        pid = 0
+    if pid and xc.pid_alive(pid):
+        return False
+    env = dict(os.environ, CROSS_AI_HOME=str(BASE))
+    env.pop(xc.DEPTH_ENV, None)
+    try:
+        proc = subprocess.Popen([sys.executable, "-I", str(SCRIPT), "once"], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, cwd=str(BASE.parent),
+                                **xc.detached_popen_kwargs())
+    except OSError as e:
+        log(T(f"开后台同步失败：{e!r}", f"Could not start the background sync: {e!r}"))
+        return False
+    with contextlib.suppress(OSError):
+        SYNC_DIR.mkdir(parents=True, exist_ok=True)
+        BG_PID.write_text(str(proc.pid))
+    return True
+
+
 def hook_context(host, event, payload=None, sync=True):
     """钩子要附上的文字（别家的交接卡和新增记忆、读不出记录的提醒、额度提醒），不打印；没有要附的返回 None。
     给包装脚本用（run_hook 也用它）：host 是 claude / codex / agy，event 是 prompt / pre / stop，
     payload 是那家钩子从标准输入交来的 JSON（dict）。sync=False 时不先同步（调用方自己同步过了）。
-    被 cross-ai 调起的子进程（CROSS_AI_DEPTH ≥ 1）里什么都不做；stop 事件只同步。
-    去重和以前一样：每段对话（session_id / conversationId）各有一个水位，只附水位之后的新动态；
-    Antigravity 同一轮里重复触发（lastUserInput 没变）返回 None。"""
+    被 cross-ai 调起的子进程（CROSS_AI_DEPTH ≥ 1）里什么都不做；stop 事件只同步（Antigravity 的 stop 另外结束这一轮）。
+    同步有时间上限，大记录留给后台（见 hook_sync）。
+    去重：每段对话（session_id / conversationId）各有一份水位，已经附过的别家动态不再附（见 peer_updates）；
+    Antigravity 同一轮里重复触发（lastUserInput 没变、这一轮还没结束）返回 None。"""
     if host not in PEERS:
         raise ValueError(T(f"host 只能是 claude / codex / agy：{host!r}", f"host must be claude, codex or agy: {host!r}"))
     if os.environ.get(xc.DEPTH_ENV, "0") not in ("", "0"):  # 被 cross-ai 调起的子进程：不注入，也不同步
@@ -812,12 +982,16 @@ def hook_context(host, event, payload=None, sync=True):
     payload = payload if isinstance(payload, dict) else {}
     if sync:
         with contextlib.suppress(Exception):
-            sync_once(wait=0.8)
-    if event == "stop":
-        return None
+            hook_sync()
     if host == "agy":
         key = f"agy:{payload.get('conversationId') or 'default'}"
+        if event == "stop":
+            with contextlib.suppress(Exception):
+                end_of_turn(key)
+            return None
         msg = hook_message(host, key, str(payload.get("lastUserInput") or "") or None)
+    elif event == "stop":
+        return None
     else:
         msg = hook_message(host, f"{host}:{payload.get('session_id') or payload.get('sessionId') or 'default'}")
     return msg or None
@@ -825,32 +999,45 @@ def hook_context(host, event, payload=None, sync=True):
 
 def format_hook_output(host, event, msg):
     """hook_context 的结果 -> 那家钩子要的标准输出：Claude / Codex 是 additionalContext，Antigravity 是 injectSteps；
-    没有要附的：Claude 和 Antigravity 输出 {}（Antigravity 的 stop 是 {"decision": "allow"}），Codex 什么都不输出。"""
+    没有要附的：Claude 和 Antigravity 输出 {}（Antigravity 的 stop 是 {"decision": "allow"}），Codex 什么都不输出。
+    JSON 用 \\u 转义写成纯 ASCII：标准输出不是 UTF-8（Windows 的代码页、LC_ALL=…ISO8859-1）也照样写得出去。"""
     if host == "agy":
         if event == "stop":
             return json.dumps({"decision": "allow"})
-        return json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}, ensure_ascii=False) if msg else "{}"
+        return json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}) if msg else "{}"
     if msg and event != "stop":
-        return json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": msg}}, ensure_ascii=False)
-    return {"claude": "{}", "codex": ""}[host]
+        return json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": msg}})
+    return {"claude": "{}", "codex": ""}.get(host, "{}")
+
+
+def empty_hook_output(host, event):
+    """出了任何问题时那家钩子要的「什么都不附」。"""
+    if host == "agy" and event == "stop":
+        return '{"decision": "allow"}'
+    return "" if host == "codex" else "{}"
 
 
 def run_hook(host, event):
+    """钩子入口：什么情况下都输出那家要的格式、退出码 0（钩子绝不能让那家报错）。"""
+    out = empty_hook_output(host, event)
     try:
-        payload = json.loads(sys.stdin.read() or "{}")
-    except ValueError:
-        payload = {}
-    msg = None
-    try:
-        msg = hook_context(host, event, payload)
-    except Exception as e:  # 钩子绝不能让那家报错
+        try:
+            payload = json.loads(sys.stdin.read() or "{}")
+        except ValueError:
+            payload = {}
+        out = format_hook_output(host, event, hook_context(host, event, payload))
+    except Exception as e:
         log(T(f"钩子出错：{e!r}", f"Hook failed: {e!r}"))
-    print(format_hook_output(host, event, msg))
+    try:
+        print(out)
+    except Exception:
+        with contextlib.suppress(Exception):
+            sys.stdout.write(empty_hook_output(host, event) + "\n")
 
 
 # ---------------------------------------------------------------- 安装
 
-MARKER_RE = re.compile(r"ai_sync\.py[\"']?\s+hook\s")  # 认出 cross-ai 装的钩子（不管前面有没有 env CROSS_AI_HOME=…）
+MARKER_RE = xc.HOOK_MARK_RE  # 认出 cross-ai 装的钩子（不管前面有没有 env CROSS_AI_HOME=…）
 CLAUDE_SETTINGS = HOME / ".claude" / "settings.json"
 CODEX_HOOKS = CODEX_HOME / "hooks.json"
 AGY_HOOKS = HOME / ".gemini" / "config" / "hooks.json"
@@ -898,11 +1085,20 @@ def _done(remove, path):
     return T(f"已移除 {path}", f"Removed from {path}") if remove else T(f"已写入 {path}", f"Wrote {path}")
 
 
+def _invalid(path):
+    return T(f"跳过 {path}：不是合法的 JSON 对象（带注释、多余的逗号？），没有改动，请手动检查",
+             f"Skipped {path}: not a valid JSON object (comments, trailing commas?); left unchanged, please check it by hand")
+
+
 def install_claude_codex(path, host, with_matcher, remove=False, python=None, home=None):
-    data = read_json(path)
-    if not data and path.exists() and path.read_text().strip():
-        return T(f"跳过 {path}：不是合法 JSON，请手动检查", f"Skipped {path}: not valid JSON; please check it by hand")
+    data = xc.read_json_strict(path)  # {} 是合法的（uninstall 会留下它）；读不懂的不覆盖
+    if data is None:
+        return _invalid(path)
+    if remove and not path.exists():
+        return None
     hooks = data.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        return _invalid(path)
     for event, arg in (("UserPromptSubmit", "prompt"), ("Stop", "stop")):
         groups = _strip_ours(hooks.get(event))
         if not remove:
@@ -922,7 +1118,11 @@ def install_claude_codex(path, host, with_matcher, remove=False, python=None, ho
 
 
 def install_agy(remove=False, python=None, home=None):
-    data = read_json(AGY_HOOKS)
+    data = xc.read_json_strict(AGY_HOOKS)  # 读不懂（注释、多余的逗号）就不动它，免得把用户自己的钩子冲掉
+    if data is None:
+        return _invalid(AGY_HOOKS)
+    if remove and "cross-ai-sync" not in data:
+        return None
     data.pop("cross-ai-sync", None)
     if not remove:
         data["cross-ai-sync"] = {
@@ -1019,9 +1219,27 @@ def resolve_python(value):
     return os.path.abspath(found) if found else None
 
 
+def refresh_statusline(home):
+    """Claude Code 的状态栏是 cross-ai statusline 的话，让它写到同一个数据目录（钩子在那里读 Claude 的额度）。"""
+    fn_cmd = _quota_fn("statusline_command")
+    path = xc.home() / ".claude" / "settings.json"
+    data = xc.read_json_strict(path)
+    sl = data.get("statusLine") if data else None
+    if not (fn_cmd and isinstance(sl, dict) and re.search(r"cross[_-]ai(?:\.py)?['\"]?\s+statusline\b", str(sl.get("command") or ""))):
+        return None
+    default = os.path.realpath(xc.home() / ".cross-ai")
+    want = fn_cmd(None if not home or os.path.realpath(home) == default else home)
+    if sl.get("command") == want:
+        return None
+    data["statusLine"] = dict(sl, command=want)
+    backup(path)
+    write_json(path, data, indent=2)
+    return T(f"已让 cross-ai 状态栏写到同一个数据目录：{path}", f"Pointed the cross-ai status line at the same data dir: {path}")
+
+
 def cmd_install(args, remove=False):
     msgs = []
-    home = getattr(args, "home", None) or os.environ.get("CROSS_AI_HOME") or None
+    home = getattr(args, "home", None) or os.environ.get("CROSS_AI_HOME") or (xc.hook_home() if remove else None)
     if home:
         home = os.path.abspath(os.path.expanduser(home))
         set_data_home(home)  # 首次同步、配置都写到这里
@@ -1030,9 +1248,13 @@ def cmd_install(args, remove=False):
         sys.exit(T(f"找不到 Python：{args.python}", f"Python not found: {args.python}"))
     if (HOME / ".claude").is_dir():
         msgs.append(install_claude_codex(CLAUDE_SETTINGS, "claude", True, remove, python, home))
-    if CODEX_HOME.is_dir():
-        msgs.append(install_claude_codex(CODEX_HOOKS, "codex", False, remove, python, home))
         if not remove:
+            with contextlib.suppress(Exception):
+                msgs.append(refresh_statusline(home))
+    if CODEX_HOME.is_dir():
+        res = install_claude_codex(CODEX_HOOKS, "codex", False, remove, python, home)
+        msgs.append(res)
+        if not remove and res == _done(False, CODEX_HOOKS):  # 真的写了才提醒去信任
             msgs.append(T("  → Codex 要你亲自信任新钩子一次：命令行里输入 /hooks，桌面版在 设置 > Hooks。",
                           "  → Codex asks you to trust the new hooks once: type /hooks in the CLI, or Settings > Hooks in the app."))
     if (HOME / ".gemini").is_dir():
@@ -1053,7 +1275,7 @@ def cmd_install(args, remove=False):
         for path in digest_paths().values():
             if path.exists():
                 msgs.append(T(f"摘要文件：{path}", f"Digest: {path}"))
-    print("\n".join(msgs))
+    print("\n".join(m for m in msgs if m))
 
 
 def cmd_status(_args):
@@ -1127,5 +1349,23 @@ def main():
         cmd_status(args)
 
 
+def _main_guarded():
+    """钩子（hook …）走这里：参数、配置、编码出了什么问题，都照样输出那家要的空结果、退出码 0。"""
+    argv = sys.argv[1:]
+    if argv[:1] != ["hook"]:
+        return main()
+    host, event = (argv[1:3] + ["", ""])[:2]
+    try:
+        main()
+    except SystemExit as e:
+        if e.code not in (0, None):
+            with contextlib.suppress(Exception):
+                print(empty_hook_output(host, event))
+    except BaseException as e:  # noqa: B036 — 钩子绝不能让那家报错
+        log(f"hook: {e!r}")
+        with contextlib.suppress(Exception):
+            print(empty_hook_output(host, event))
+
+
 if __name__ == "__main__":
-    main()
+    _main_guarded()

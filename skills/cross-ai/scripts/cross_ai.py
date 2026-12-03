@@ -62,15 +62,20 @@ SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 # Antigravity 在 plan 模式下偶尔只交回一份「计划」，等人点 Proceed，没有真正干活
 AGY_STUB_RE = re.compile(r"\b(click|press|hit)\s+[\"'“]?proceed\b|\bshall i proceed\b|\bready to proceed\?", re.I)
 
-# --allow-cmd：只读模式下不放行的命令开头（按词比，第一个词只看文件名，/bin/rm 也算 rm）。
+# --allow-cmd：只读模式下不放行的命令开头（按词比，不分大小写——macOS 默认的文件系统里 RM 就是 rm；
+# 第一个词只看文件名，/bin/rm 也算 rm）。
 # 放行规则只匹配命令的开头，所以放行的开头和下面任一条「一个是另一个的开头」就拒绝：
 # git 会放行 git push，rm -r 本身就是 rm，python3 能跑任意代码。
+# 「替别的命令跑」的包装命令（command、nice、timeout、xcrun……）后面接什么都行，也一律拒绝；以 VAR=值 开头的也拒绝。
 # 这只挡明显会改文件的写法，不是沙箱（比如 git log --output=文件 照样能写）；真正的保护是各家自己的只读模式和沙箱。
 WRITE_CMDS = (
     "rm", "rmdir", "unlink", "mv", "cp", "dd", "tee", "touch", "mkdir", "ln", "chmod", "chown", "truncate", "shred",
-    "install", "find", "sed", "awk", "xargs", "sudo", "doas", "env", "eval", "exec", "nohup",
-    "sh", "bash", "zsh", "fish", "dash", "ksh", "python", "python3", "node", "deno", "bun", "ruby", "perl", "php",
-    "osascript", "pwsh", "powershell", "cmd",
+    "install", "find", "sed", "awk", "xargs", "sudo", "doas", "su", "env", "eval", "exec", "nohup", "source", ".",
+    "command", "builtin", "nice", "renice", "ionice", "time", "timeout", "gtimeout", "stdbuf", "arch", "xcrun",
+    "caffeinate", "taskset", "chrt", "chroot", "setsid", "script", "unbuffer", "flock", "watch", "nocorrect", "noglob",
+    "busybox", "open", "launchctl", "systemd-run", "runuser", "fakeroot", "firejail", "parallel", "entr", "trap",
+    "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "python", "python3", "node", "deno", "bun", "ruby",
+    "perl", "php", "osascript", "pwsh", "powershell", "cmd",
     "git push", "git commit", "git reset", "git checkout", "git clean", "git restore", "git switch", "git stash",
     "git rebase", "git merge", "git pull", "git apply", "git am", "git cherry-pick", "git revert", "git rm", "git mv",
     "git branch", "git tag", "git config", "git worktree", "git update-ref",
@@ -129,7 +134,10 @@ def _write_capable(prefix):
         return T("引号没配对", "its quotes are unbalanced")
     if not words:
         return T("是空的", "it is empty")
-    words[0] = re.split(r"[\\/]", words[0])[-1]
+    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
+        return T("以 VAR=值 开头：后面接什么命令都放行了", "it starts with VAR=value, which would allow any command after it")
+    words = [w.lower() for w in words]  # 不分大小写的文件系统（macOS 默认）里 RM 就是 rm
+    words[0] = re.sub(r"\.exe$", "", re.split(r"[\\/]", words[0])[-1])
     if words[0] == "git" and len(words) > 1 and words[1].startswith("-"):
         return T("git 后面要先写子命令（比如 git log），以选项开头的话后面接什么子命令都放行了",
                  "put the git subcommand first (e.g. git log); a prefix ending in options would allow any subcommand")
@@ -179,6 +187,57 @@ def _cmd_list(allow):
 
 # ---------------------------------------------------------------- 三家的调用
 
+# 只读调用 Codex 时关掉的功能：-s read-only 只管模型生成的 shell 命令，管不到这些能对外做事的工具
+CODEX_READONLY_FEATURES = ("apps", "browser_use", "computer_use")
+CODEX_MCP_HEADER_RE = re.compile(r"^\s*\[\s*mcp_servers\.(\"?)([A-Za-z0-9_-]+)\1\s*\]\s*(?:#.*)?$", re.M)
+
+
+def codex_mcp_names(cwd=None):
+    """Codex 配置里的 MCP 服务器名（$CODEX_HOME/config.toml，再加工作目录的 .codex/config.toml）。
+    只按 [mcp_servers.名字] 小节头找，不用 tomllib（3.9 没有）；名字只认 Codex 允许的字母、数字、- 和 _。"""
+    names = []
+    for f in [xc.codex_home() / "config.toml"] + ([Path(cwd) / ".codex" / "config.toml"] if cwd else []):
+        try:
+            text = f.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for m in CODEX_MCP_HEADER_RE.finditer(text):
+            if m.group(2) not in names:
+                names.append(m.group(2))
+    return names
+
+
+def codex_readonly_overrides(cwd):
+    """只读调用 Codex 时加的 -c：关掉 apps / 浏览器 / 操作电脑，停用配置里的每个 MCP 服务器。
+    写成 -c features.X=false（等同 --disable X；旧版 Codex 不认识的功能名只是忽略，不会报错）。
+    Codex 插件自带的 MCP 服务器不在 config.toml 里，管不到。"""
+    out = []
+    for f in CODEX_READONLY_FEATURES:
+        out += ["-c", f"features.{f}=false"]
+    for name in codex_mcp_names(cwd):
+        out += ["-c", f"mcp_servers.{name}.enabled=false"]
+    return out
+
+
+_CLAUDE_HELP = {}
+
+
+def claude_supports(exe, flag):
+    """claude --help 里有没有 flag（不花额度；每个进程只问一次）。"""
+    if exe not in _CLAUDE_HELP:
+        p = run([exe, "--help"], "", child_env(), None, 30)
+        _CLAUDE_HELP[exe] = ((p.stdout or "") + (p.stderr or "")) if p else ""
+    return flag in _CLAUDE_HELP[exe]
+
+
+def claude_user_settings():
+    """~/.claude/settings.json 里登录要用的部分：env（比如 CC Switch 写的 ANTHROPIC_BASE_URL / 令牌）和 apiKeyHelper。
+    --restricted 不读设置文件，这两样由 cross-ai 转交，免得被调用的 Claude 登不上。"""
+    d = xc.read_json(xc.home() / ".claude" / "settings.json")
+    env = {str(k): str(v) for k, v in (d.get("env") or {}).items()} if isinstance(d.get("env"), dict) else {}
+    helper = d.get("apiKeyHelper") if isinstance(d.get("apiKeyHelper"), str) else None
+    return env, helper
+
 class Opts:
     def __init__(self, cwd, write=False, model=None, effort=None, timeout=900, extra_dirs=(),
                  keep=False, resume=None, schema=None, allow=()):
@@ -223,6 +282,8 @@ def run_codex(prompt, o):
             cmd += ["-c", f'model_reasoning_effort="{o.effort}"']
         if o.schema:
             cmd += ["--output-schema", str(o.schema)]
+        if not o.write:  # 只读：沙箱只管 shell 命令，MCP 服务器、apps、浏览器和操作电脑的工具另外关掉
+            cmd += codex_readonly_overrides(o.cwd)
         cmd += ([o.resume] if o.resume else []) + ["-"]
         p = run(cmd, prompt, child_env(), o.cwd, o.timeout)
         if p is None:
@@ -247,6 +308,20 @@ def run_claude(prompt, o):
     exe = need("claude")
     # 不加载 MCP 服务器和 skill 列表：被调用时用不上，却会多占几十万 token
     cmd = [exe, "-p", "--output-format", "json", "--strict-mcp-config", "--disable-slash-commands"]
+    env = child_env()
+    if not o.write:
+        # 只读：不加载项目和本地设置（.claude/settings*.json）——-p 不弹信任提示，不受信任的仓库里的钩子会照跑，
+        # 它的 permissions.allow 也会放宽 Bash
+        if o.allow and claude_supports(exe, "--restricted"):
+            # 放行了命令：连用户自己的设置文件也不读（用户级 permissions.allow 也会在 dontAsk 下放行别的命令），
+            # 只认这里给的 --allowedTools；登录要用的 env / apiKeyHelper 由我们转交
+            cmd.append("--restricted")
+            senv, helper = claude_user_settings()
+            env.update({k: v for k, v in senv.items() if k != DEPTH_ENV})
+            if helper:
+                cmd += ["--settings", json.dumps({"apiKeyHelper": helper}, ensure_ascii=False)]
+        else:
+            cmd += ["--setting-sources", "user"]
     if o.resume:
         cmd += ["--resume", o.resume]
     elif not o.keep:
@@ -272,7 +347,7 @@ def run_claude(prompt, o):
         cmd += ["--model", o.model]
     if o.effort:
         cmd += ["--effort", o.effort]
-    p = run(cmd, prompt, child_env(), o.cwd, o.timeout)
+    p = run(cmd, prompt, env, o.cwd, o.timeout)
     if p is None:
         return _timed_out("claude", o.timeout)
     try:
@@ -472,7 +547,7 @@ def cmd_ask(args):
     cwd = resolve_cwd(args.cwd)
     allow = allowed_commands(args.allow_cmd, args.write)  # 在放到后台之前就检查，错了马上说
     codex_allow_note(args.allow_cmd, targets)
-    if args.background:
+    if args.background and not os.environ.get(xc.JOB_ENV):  # 后台任务的工作进程里照常在前台跑
         return start_job("ask", targets, cwd, text)
     text, redacted = scrub(text)
     if args.resume:
@@ -796,7 +871,7 @@ def cmd_review(args):
     cwd = resolve_cwd(args.cwd)
     allow = allowed_commands(args.allow_cmd, False)  # 审查总是只读
     codex_allow_note(args.allow_cmd, targets)
-    if args.background:
+    if args.background and not os.environ.get(xc.JOB_ENV):
         return start_job("review", targets, cwd, None)
     info = collect_review_input(cwd, args.scope, args.base, args.commit)
     if info["redacted"]:
@@ -839,18 +914,22 @@ def cmd_review(args):
 # ---------------------------------------------------------------- 后台任务
 
 def start_job(kind, targets, cwd, prompt_text):
+    """放到后台：工作进程用同样的参数再跑一遍这条命令。它在你敲命令的目录里跑（相对路径的 --cwd、--file、
+    --context、--out 和前台一样解析），环境变量 CROSS_AI_JOB 让它在前台跑完，不会再开新的后台任务
+    （--background 写成 --backg 这类缩写也一样）。"""
     JOBS.mkdir(parents=True, exist_ok=True)
     jid = datetime.now().strftime("%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
     argv = [a for a in sys.argv[1:] if a != "--background"]
+    shell_cwd = os.getcwd()
     stdin_file = None
     if prompt_text is not None and "-" in argv:  # 问题从标准输入来：先存下来
         stdin_file = JOBS / f"{jid}.in"
         stdin_file.write_text(prompt_text, encoding="utf-8")
-    spec = {"id": jid, "kind": kind, "targets": targets, "cwd": cwd, "argv": argv, "stdin": str(stdin_file) if stdin_file else None,
-            "status": "running", "created": now_iso()}
+    spec = {"id": jid, "kind": kind, "targets": targets, "cwd": cwd, "shell_cwd": shell_cwd, "argv": argv,
+            "stdin": str(stdin_file) if stdin_file else None, "status": "running", "created": now_iso()}
     (JOBS / f"{jid}.json").write_text(json.dumps(spec, ensure_ascii=False, indent=1), encoding="utf-8")
     # 和当前终端脱开、自成一组（macOS / Linux：新会话；Windows：新进程组、不弹窗口），取消时整组停掉
-    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_job", jid], cwd=cwd,
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_job", jid], cwd=shell_cwd,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      **xc.detached_popen_kwargs())
     prune_jobs()
@@ -869,8 +948,11 @@ def _job_worker(jid):
         stdin = stack.enter_context(open(spec["stdin"], encoding="utf-8")) if spec.get("stdin") else subprocess.DEVNULL
         out = stack.enter_context(open(JOBS / f"{jid}.out", "w", encoding="utf-8"))
         err = stack.enter_context(open(JOBS / f"{jid}.err", "w", encoding="utf-8"))
-        p = subprocess.run([sys.executable, str(Path(__file__).resolve())] + spec["argv"], cwd=spec["cwd"],
-                           stdin=stdin, stdout=out, stderr=err)
+        run_cwd = spec.get("shell_cwd") or spec["cwd"]  # 旧任务没有 shell_cwd
+        if not Path(run_cwd).is_dir():
+            run_cwd = spec["cwd"]
+        p = subprocess.run([sys.executable, str(Path(__file__).resolve())] + spec["argv"], cwd=run_cwd,
+                           stdin=stdin, stdout=out, stderr=err, env=dict(os.environ, **{xc.JOB_ENV: jid}))
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     if spec.get("status") == "running":
         spec.update(status="done" if p.returncode == 0 else "failed", exit=p.returncode, finished=now_iso())
@@ -1003,7 +1085,13 @@ def cmd_check(args):
         print(f"{'CodexBar':<12} {cb}")
     except ImportError:
         pass
-    print(f"{T('记录目录', 'Data dir'):<12} {DATA}")
+    print(f"{T('记录目录', 'Data dir'):<12} {xc.data_dir()}")
+    hooked = xc.hook_home()
+    if hooked and os.path.realpath(os.path.expanduser(hooked)) != os.path.realpath(xc.data_dir()):
+        print(T(f"{'':<12} 同步钩子用的是另一个数据目录：{hooked}（ai_sync.py install --home 设的；"
+                f"想让这里也用它，设环境变量 CROSS_AI_HOME={hooked}）",
+                f"{'':<12} The sync hooks use another data dir: {hooked} (set by ai_sync.py install --home; "
+                f"set CROSS_AI_HOME={hooked} to use it here too)"))
 
 
 # ---------------------------------------------------------------- 入口

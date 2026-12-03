@@ -2,8 +2,12 @@
 import json, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _common import log_prompt, record, REVIEW
-record("claude")
 a = sys.argv[1:]
+if a == ["--help"]:  # 不记进调用日志：cross-ai 只是查有没有某个选项；FAKE_CLAUDE_RESTRICTED=1 时列出 --restricted
+    print("Usage: claude [options]\n  --setting-sources <sources>\n  --settings <file-or-json>"
+          + ("\n  --restricted  Restricted mode" if os.environ.get("FAKE_CLAUDE_RESTRICTED") else ""))
+    sys.exit(0)
+record("claude")
 if a == ["--version"]:
     print("9.9.9 (Claude Code fake)"); sys.exit(0)
 if a[:2] == ["auth", "status"]:
