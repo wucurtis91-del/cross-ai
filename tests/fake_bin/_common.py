@@ -7,6 +7,9 @@ def record(name):
     if log:
         with open(log, "a", encoding="utf-8") as f:
             f.write(json.dumps({"bin": name, "argv": sys.argv[1:], "depth": os.environ.get("CROSS_AI_DEPTH")}) + "\n")
+    if sys.argv[1:2] == ["mcp"]:  # 三家的 mcp 子命令共用 _mcp.py 里的假实现（处理完就退出），不用改三个脚本
+        import _mcp
+        _mcp.handle(name, sys.argv[1:])
 
 
 REVIEW = {"verdict": "needs-attention", "summary": "fake review", "missing_context": [],
