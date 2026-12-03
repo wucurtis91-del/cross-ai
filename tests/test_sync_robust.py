@@ -317,6 +317,40 @@ class BrokenTranscriptTest(Base):
         self.assertIn("disk full", health["Claude"]["error"])
         self.assertEqual((n1, n2), (1, 0))
 
+    def test_card_rebuild_failures_are_not_retried_every_round(self):
+        """卡片格式升级后读不了的旧记录（比如后台找不到 zstd 的 .zst）：一小时内不再每轮重试，
+        同一种错误一轮只记一行，以前导出的记录照旧列着。"""
+        for sid in ("old1", "old2"):
+            fx.jl(self.home / f".claude/projects/-tmp-p/{sid}.jsonl", [
+                {"type": "user", "timestamp": "2026-12-03T07:00:00Z", "message": {"content": "以前导出过的对话 " + sid}}])
+        res = self.run_lib("""
+            g["sync_once"](wait=1)
+            logs, parsed = [], []
+            g["log"] = logs.append
+            parse = g["xt"].parse_session
+            def failing(kind, src, meta=None):
+                sid = src["id"] if isinstance(src, dict) else src
+                parsed.append(sid)
+                if sid in ("old1", "old2"):
+                    raise RuntimeError("needs zstd")
+                return parse(kind, src, meta)
+            g["xt"].parse_session = failing
+            g["CARD_V"] += 1
+            g["sync_once"](wait=1, force=True)
+            first = [m for m in logs if "needs zstd" in m]
+            g["sync_once"](wait=1, force=True)
+            state = g["read_json"](g["STATE"])
+            listed = sorted(sid for _, sid, _ in g["entries"](state, ["Claude"], with_ids=True))
+            print(json.dumps([parsed.count("old1"), parsed.count("old2"), first, len([m for m in logs if "needs zstd" in m]), listed]))
+        """)
+        n1, n2, first, total, listed = res
+        self.assertEqual((n1, n2), (1, 1))  # 第二轮没有再解析
+        self.assertEqual(len(first), 1)  # 两个会话、同一种错误：一行
+        self.assertIn("2", first[0])
+        self.assertIn("old1", first[0])
+        self.assertEqual(total, 1)
+        self.assertTrue({"old1", "old2"} <= set(listed))  # 以前导出的照旧列着
+
     def test_codex_thread_opened_but_unused_is_not_a_health_problem(self):
         """C6：刚打开、还没说话的 Codex 对话（只有 session_meta 和设置）不算「Codex 改了格式」。"""
         p = self.home / ".codex/sessions/2026/12/03/rollout-2026-12-03T09-00-00-11111111-eeee-7000-8000-000000000001.jsonl"

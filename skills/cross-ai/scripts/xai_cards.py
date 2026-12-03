@@ -244,6 +244,7 @@ def build_card(session, transcript=None):
     status = next((x for t in reversed(turns) if t.get("role") == "assistant"
                    for x in [reply_text(t.get("text"))] if x), "")
     files, commands, todos = {}, [], None
+    finished = False  # 桌面版正常收尾（wrap_up）过、之后没再动清单：界面上全打了勾，卡片不列待办
     for t in turns:
         for tool in t.get("tools") or []:
             for p in tool.get("paths") or []:
@@ -258,12 +259,14 @@ def build_card(session, transcript=None):
             if cmd and (not commands or commands[-1] != cmd):
                 commands.append(cmd)
             if tool.get("todos") is not None:
-                todos = tool["todos"]
+                todos, finished = tool["todos"], False
+            elif (tool.get("todo_ops") or {}).get("finish"):
+                finished = True  # 清单本身不变：下一回合的 advance / done 还是在它上面接着走
             elif tool.get("todo_ops"):
-                todos = xt.apply_todo_ops(todos, tool["todo_ops"])
+                todos, finished = xt.apply_todo_ops(todos, tool["todo_ops"]), False
     files = list(files)
-    open_todos = [{"text": _cut(x.get("text"), TODO_LEN), "status": x.get("status") or "pending"}
-                  for x in todos or [] if x.get("status") != "completed"]
+    open_todos = [] if finished else [{"text": _cut(x.get("text"), TODO_LEN), "status": x.get("status") or "pending"}
+                                      for x in todos or [] if x.get("status") != "completed"]
     return {
         "kind": session.get("kind") or "", "id": session.get("id") or "",
         "title": _cut(xc.redact(session.get("title")), TITLE_MAX), "cwd": cwd, "branch": "" if session.get("branch") == "HEAD" else session.get("branch") or "",

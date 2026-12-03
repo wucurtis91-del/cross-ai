@@ -2,8 +2,10 @@
 
 ## 未发布 / Unreleased
 
-- 交接卡的「没做完的待办」跟得上 Claude 桌面版的增量计划更新（`advance`、`done` / `start`，收尾的 `wrap_up` 全部打勾），不再停在第一次发的清单上；卡片格式版本加一，旧卡片下次同步时重新生成。
-- Handoff cards now follow the Claude desktop app's incremental plan updates (`advance`, `done` / `start`, and `wrap_up` checking everything off) instead of freezing on the first list; card format version bumped so old cards are rebuilt on the next sync.
+- 交接卡的「没做完的待办」跟得上 Claude 桌面版的增量计划更新（`advance`、`done` / `start`），不再停在第一次发的清单上：正常收尾（`wrap_up`）后卡片不列待办，卡住等回答（`blocked`）时照旧列，下一回合接着推进时在原清单上继续；卡片格式版本更新，旧卡片下次同步时重新生成。
+- Handoff cards now follow the Claude desktop app's incremental plan updates (`advance`, `done` / `start`) instead of freezing on the first list: a normal `wrap_up` hides open to-dos on the card, a `blocked` `wrap_up` waiting on your reply still lists them, and a follow-up turn's updates continue on the original list; card format version bumped so old cards are rebuilt on the next sync.
+- 同步：读不了的旧记录（比如后台找不到 `zstd` 的 Codex `.jsonl.zst`）在卡片格式升级后不再每一轮都重试、刷屏，照旧一小时试一次；同一种错误一轮只记一行。`install --daemon` 把安装时的 `PATH` 写进 LaunchAgent / systemd 单元（已经装了后台常驻的用户，重跑一次 `install --daemon` 才会带上 `PATH`，Linux 上还要重载并重启服务）；找 `zstd` 也会看 `~/.local/bin`。
+- Sync: transcripts that cannot be read (e.g. Codex `.jsonl.zst` when the service cannot find `zstd`) are no longer retried and logged on every pass after a card format bump; still retried hourly, and one log line per distinct error per pass. `install --daemon` writes your install-time `PATH` into the LaunchAgent / systemd unit (users who already installed the background service need to re-run `install --daemon` to pick up `PATH`, and reload/restart the unit on Linux); `zstd` is also looked up in `~/.local/bin`.
 - 测试：假 `agy` 的重置时间挪到 2099 年，文字版额度测试不会再过期失败。/ Tests: the fake `agy` reset time moved to 2099 so the text quota test can't expire.
 
 ## 0.2.0 (2026-12-03)

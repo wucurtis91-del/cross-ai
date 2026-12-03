@@ -614,16 +614,19 @@ class SyncTest(unittest.TestCase):
         out, plist, plist2, calls, plist_left, unit, sync_dir, script = res
         self.assertEqual(plist["Label"], "com.cross-ai.sync")
         self.assertEqual(plist["ProgramArguments"], ["/opt/py 3/bin/python3", "-I", script, "watch"])
-        self.assertEqual(plist["EnvironmentVariables"], {"CROSS_AI_HOME": "/data/x home"})
+        env = plist["EnvironmentVariables"]
+        self.assertEqual(env["CROSS_AI_HOME"], "/data/x home")
+        self.assertTrue(env["PATH"].startswith(str(fake)))  # 带上安装时的 PATH：launchd 默认的找不到 zstd、agy 这些
         self.assertEqual(plist["StandardErrorPath"], sync_dir + "/watch.log")
         self.assertTrue(plist["KeepAlive"] and plist["RunAtLoad"])
-        self.assertNotIn("EnvironmentVariables", plist2)
+        self.assertEqual(list(plist2["EnvironmentVariables"]), ["PATH"])  # 没给 --home 就不写 CROSS_AI_HOME
         self.assertEqual(calls, ["bootstrap", "bootout", "bootstrap", "bootout"])  # 重装先卸再装；卸掉时只卸一次
         self.assertFalse(plist_left)
         self.assertEqual(out["mac_rm_again"], [])
         self.assertIn('ExecStart="/opt/$$py/python3" "-I" "' + script + '" "watch"', unit)  # ExecStart 里 $ 写成 $$
         self.assertIn("Restart=always", unit)
         self.assertIn('Environment="CROSS_AI_HOME=/data/50%% $home"', unit)  # systemd 里 % 要写成 %%
+        self.assertIn('Environment="PATH=' + str(fake), unit)
         self.assertIn("WantedBy=default.target", unit)
         self.assertIn("systemctl --user daemon-reload && systemctl --user enable --now cross-ai-sync.service", "\n".join(out["linux"]))
         self.assertIn("systemctl --user disable --now cross-ai-sync.service", "\n".join(out["linux_rm"]))

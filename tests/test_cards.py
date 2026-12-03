@@ -145,7 +145,16 @@ class CardsTest(unittest.TestCase):
         self.assertEqual(c["todos"], [{"text": "测", "status": "pending"}, {"text": "报", "status": "in_progress"}])
         done = xcards.build_card(session([turn("user", "修一下"), turn("assistant", "", steps + [ct("mcp__ccd_turn__wrap_up", {"recap": "好了"})])],
                                          kind="Claude"))
-        self.assertEqual(done["todos"], [])
+        self.assertEqual(done["todos"], [])  # 正常收尾：界面上全打了勾
+        # 卡住等用户回答的收尾：计划还开着（真实记录里接下来 app 回「step 4 of 4 is in progress」）
+        blocked = xcards.build_card(session([turn("user", "修一下"), turn("assistant", "", steps + [
+            ct("mcp__ccd_turn__wrap_up", {"recap": "等你", "ask": "选哪个？", "blocked": True})])], kind="Claude"))
+        self.assertEqual(blocked["todos"], c["todos"])
+        # 正常收尾之后，下一回合接着 advance：在收尾前的清单上接着走，不是在「全打勾」的上面
+        later = xcards.build_card(session([turn("user", "修一下"), turn("assistant", "", steps + [ct("mcp__ccd_turn__wrap_up", {"recap": "好了"})]),
+                                           turn("user", "继续"), turn("assistant", "", [ct("mcp__ccd_turn__update_plan", {"advance": True})])],
+                                          kind="Claude"))
+        self.assertEqual(later["todos"], [{"text": "测", "status": "in_progress"}])  # 「报」做完，开始唯一没做的「测」
 
     def test_session_written_by_transfer(self):
         # xai_transfer 合成的会话：说明自成一段（或整条就是说明），工具压成「[工具] …」行，最后附交接卡

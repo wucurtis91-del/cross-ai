@@ -256,6 +256,7 @@ Antigravity 的 IDE 版和命令行版（`agy`）两边的对话都读。定时�
 - macOS：`~/Library/LaunchAgents/com.cross-ai.sync.plist`，装好直接加载，日志在 `~/.cross-ai/sync/watch.log`。
 - Linux：写 `~/.config/systemd/user/cross-ai-sync.service`，启用命令（`systemctl --user daemon-reload && systemctl --user enable --now cross-ai-sync.service`）打印出来由你自己运行。
 - Windows：只打印一行 `schtasks` 建议（实验性，没测过）。
+- macOS 和 Linux 的常驻任务会记下安装时的 `PATH`：launchd / systemd 默认的 `PATH` 很短，找不到装在 Homebrew、conda 等地方的 `zstd`（读 Codex 压缩过的旧记录要用）。之后把这些工具挪了地方，重跑一次 `install --daemon`；在 Linux 上还要再运行它提示重载并重启单元的 `systemctl --user daemon-reload && systemctl --user restart cross-ai-sync.service`，才会用上新的 `PATH`。
 
 **`--home PATH`**：数据目录不用默认的 `~/.cross-ai` 时用。它会写进钩子命令（`/usr/bin/env CROSS_AI_HOME=… python3 -I …/ai_sync.py hook …`，钩子不一定继承你 shell 里的环境变量）和后台常驻；`uninstall` 不写 `--home` 时从装好的钩子命令里认出这个目录（写同一个也行），`cross-ai statusline install` 和 `cross-ai check` 也跟着用它，已经装好的 cross-ai 状态栏在 `install --home` 时改成写到这个目录（钩子在那里读额度）。`--python PATH` 指定钩子和常驻任务用哪个 Python（默认就是运行 install 的那个）。
 

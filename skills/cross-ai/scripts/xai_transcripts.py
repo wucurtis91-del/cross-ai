@@ -23,17 +23,17 @@ tool = {name, summary, summary_en, paths: [..], command: str | None, todos: [{te
     summary：一行说明（如「Bash：List files」，导出的 Markdown 用它）；summary_en：同一句的英文写法（「Bash: List files」，
     英文模式下 transfer 用）；paths：这次调用写入 / 修改的文件（只读的不算）；
     command：执行的命令行；todos：这次调用给出的完整待办清单，status 统一为 pending / in_progress / completed；
-    todo_ops（可能没有）：Claude 桌面版对上一份清单的增量更新（见 plan_ops / apply_todo_ops）；
+    todo_ops（可能没有）：Claude 桌面版对上一份清单的增量更新（见 plan_ops / apply_todo_ops），或者 {"finish": True}（没卡住的 wrap_up）；
     shown：v0.1 的 Markdown 导出里有没有这一行（没有的只用来提取路径和待办，导出时不显示）。
 
 只读各家自己的本机记录，不联网。只用 Python 标准库（3.9+）。
 """
 import contextlib
 import json
+import math
 import os
 import re
 import shlex
-import shutil
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -139,7 +139,10 @@ def todos_from(items):
 
 
 def _step_numbers(v):
-    return [int(x) for x in v if isinstance(x, (int, float)) and not isinstance(x, bool)] if isinstance(v, list) else []
+    """列表里的步骤号（整数，或者能取整的有限小数）；别的（布尔、字符串、inf / nan）不管。"""
+    if not isinstance(v, list):
+        return []
+    return [int(x) for x in v if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)]
 
 
 def plan_ops(inp):
@@ -158,12 +161,11 @@ def plan_ops(inp):
 
 def apply_todo_ops(todos, ops):
     """把增量更新套到上一份清单上，返回新清单（不改原来的）。
-    advance：进行中的那步做完，下一个没开始的开始；done / start：按步骤号；finish：全部做完（桌面版 wrap_up）。"""
+    advance：进行中的那步做完，下一个没开始的开始；done / start：按步骤号。
+    finish（桌面版没卡住的 wrap_up）不在这里套：它不改清单本身，见 xai_cards.build_card。"""
     if not todos or not ops:
         return todos
     out = [dict(t) for t in todos]
-    if ops.get("finish"):
-        return [dict(t, status="completed") for t in out]
     if ops.get("advance"):
         cur = next((i for i, t in enumerate(out) if t["status"] == "in_progress"), None)
         if cur is not None:
@@ -404,7 +406,9 @@ def _claude_tool(c):
         todos = todos_from(next((inp[k] for k in ("items", "plan", "todos") if isinstance(inp.get(k), list)), None))
         if todos is None:  # 桌面版只发增量：{"advance": true} / {"done": [2], "start": 4}
             ops = plan_ops(inp)
-    elif lname.endswith("ccd_turn__wrap_up"):  # 桌面版收尾时把清单全部打勾
+    elif lname.endswith("ccd_turn__wrap_up") and inp.get("blocked") is not True:
+        # 桌面版正常收尾：这一回合结束时界面上把清单打勾，清单本身不变（下一回合还能接着 advance）；
+        # 卡住等用户回答（blocked）的收尾什么都不算
         ops = {"finish": True}
     t = _tool(name, f"{name}：{desc}", paths, command, todos)
     if ops:
@@ -507,7 +511,7 @@ def read_rollout(path) -> str:
         return zstandard.ZstdDecompressor().decompressobj().decompress(raw).decode("utf-8", "ignore")
     except ImportError:
         pass
-    zb = next((c for c in (shutil.which("zstd"), "/opt/homebrew/bin/zstd", "/usr/local/bin/zstd") if c and Path(c).exists()), None)
+    zb = xc.find_bin("zstd")  # PATH，再找 ~/.local/bin、/opt/homebrew/bin、/usr/local/bin
     if not zb:
         raise RuntimeError(xc.T("读 Codex 压缩过的旧记录（.jsonl.zst）需要 zstd：brew install zstd",
                                 "reading compressed Codex logs (.jsonl.zst) needs zstd: brew install zstd"))

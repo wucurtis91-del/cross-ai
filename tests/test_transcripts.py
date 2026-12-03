@@ -340,10 +340,12 @@ class TranscriptsTest(unittest.TestCase):
         self.assertEqual(len(full["todos"]), 2)
         self.assertNotIn("todo_ops", full)
         self.assertEqual(ct("mcp__ccd_turn__update_plan", {"advance": True})["todo_ops"], {"advance": True})
-        self.assertEqual(ct("mcp__ccd_turn__update_plan", {"done": [1, 2.0, True, "3"], "start": 4})["todo_ops"],
-                         {"done": [1, 2], "start": 4})
+        self.assertEqual(ct("mcp__ccd_turn__update_plan", {"done": [1, 2.0, True, "3", float("inf"), float("nan")], "start": 4})["todo_ops"],
+                         {"done": [1, 2], "start": 4})  # 布尔、字符串、inf / nan 不算步骤号，也不能让整段解析失败
+        self.assertNotIn("todo_ops", ct("mcp__ccd_turn__update_plan", {"start": float("inf")}))
         self.assertNotIn("todo_ops", ct("mcp__ccd_turn__update_plan", {"start": True}))  # 认不出就当没更新
         self.assertEqual(ct("mcp__ccd_turn__wrap_up", {"recap": "x"})["todo_ops"], {"finish": True})
+        self.assertNotIn("todo_ops", ct("mcp__ccd_turn__wrap_up", {"recap": "x", "ask": "?", "blocked": True}))  # 卡住等回答：清单照旧
         self.assertIsNone(ct("mcp__ccd_turn__wrap_up", {"recap": "x"})["todos"])
 
         def plan(*states):
@@ -353,7 +355,7 @@ class TranscriptsTest(unittest.TestCase):
         self.assertEqual(xt.apply_todo_ops(plan(C, C, I), {"advance": True}), plan(C, C, C))  # 最后一步做完
         self.assertEqual(xt.apply_todo_ops(plan(P, C, P), {"advance": True}), plan(I, C, P))  # 没有进行中：从第一个没开始的开始
         self.assertEqual(xt.apply_todo_ops(plan(C, I, P, P), {"done": [2, 9], "start": 4}), plan(C, C, P, I))  # 越界的步骤号不管
-        self.assertEqual(xt.apply_todo_ops(plan(I, P), {"finish": True}), plan(C, C))
+        self.assertEqual(xt.apply_todo_ops(plan(I, P), {"finish": True}), plan(I, P))  # 收尾不改清单本身（卡片自己处理）
         before = plan(I, P)
         xt.apply_todo_ops(before, {"advance": True})
         self.assertEqual(before, plan(I, P))  # 不改原来的清单

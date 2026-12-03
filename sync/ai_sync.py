@@ -94,7 +94,7 @@ set_data_home()
 KINDS = xt.KINDS
 DIRS = {"Claude": "claude", "Codex": "codex", "Antigravity": "antigravity"}
 EXPORT_V = 2  # 导出改了就加一，下次同步全部重新导出（2：标题也隐去密钥——标题常常就是第一句话）
-CARD_V = 3  # 交接卡格式改了就加一，下次同步会重新生成（2：不列临时文件，命令里的家目录按引号处理；3：认桌面版增量更新的待办）
+CARD_V = 4  # 交接卡格式改了就加一，下次同步会重新生成（2：不列临时文件，命令里的家目录按引号处理；3/4：认桌面版增量更新的待办、卡住的 wrap_up 不清空）
 HOOK_CARDS, HOOK_CARD_BUDGET, HOOK_CARD_MIN = 2, 2500, 300  # 钩子最多附 2 张卡，合计不超过 2500 字
 HOOK_MEMORIES = 3  # 钩子最多附几条别家新增的记忆
 MEMORY_RECENT_HOURS = 48  # RECENT.md 和摘要文件里列最近多久新增的记忆
@@ -305,6 +305,7 @@ def sync_kind(kind, state, deadline=None, budget_end=None, max_bytes=None, progr
     seen = state.setdefault(kind, {})
     unexported = state.setdefault("unexported", {}).setdefault(kind, {})
     changed, outcomes, list_error, pending, deferred, skipped = 0, {}, None, False, False, set()
+    failures = {}  # (parse / export, 错误) -> [会话 ID 前 8 位]：同一种错误一轮只记一行
     try:
         listing = xt.list_sessions(kind)
     except Exception as e:  # 列表都出错了：照旧写 INDEX，记下健康问题
@@ -318,7 +319,9 @@ def sync_kind(kind, state, deadline=None, budget_end=None, max_bytes=None, progr
         if fresh and cur.get("cv") == CARD_V and card_json_path(kind, cur["file"]).exists():
             continue
         bad = unexported.get(sid)
-        if (not fresh and bad and bad.get("mtime") == src["mtime"] and bad.get("size") == src["size"]
+        # 失败过的隔一小时再试：也包括以前导出过、只是交接卡要重做的（比如卡片格式升级后读不了的 .zst 旧记录），
+        # 不然每一轮同步都会重新解析、重新报错。
+        if (bad and bad.get("mtime") == src["mtime"] and bad.get("size") == src["size"]
                 and bad.get("v") == EXPORT_V and (bad.get("empty") or time.time() - bad.get("at", 0) < FAILED_RETRY_SECONDS)):
             outcomes[sid] = None if bad.get("empty") else bad.get("error")  # 上次的结果照旧算进健康检查
             continue
@@ -334,7 +337,7 @@ def sync_kind(kind, state, deadline=None, budget_end=None, max_bytes=None, progr
         try:
             s = xt.parse_session(kind, src)
         except Exception as e:  # 一个会话坏了不影响别的
-            log(T(f"{kind} 会话 {sid[:8]} 解析失败：{e!r}", f"{kind} session {sid[:8]}: parse failed: {e!r}"))
+            failures.setdefault(("parse", repr(e)), []).append(sid[:8])
             outcomes[sid] = repr(e)
             unexported[sid] = {"mtime": src["mtime"], "size": src["size"], "v": EXPORT_V, "error": repr(e)[:300], "at": time.time()}
             continue
@@ -344,7 +347,7 @@ def sync_kind(kind, state, deadline=None, budget_end=None, max_bytes=None, progr
         try:
             info = export(kind, src, s)
         except Exception as e:
-            log(T(f"{kind} 会话 {sid[:8]} 导出失败：{e!r}", f"{kind} session {sid[:8]}: export failed: {e!r}"))
+            failures.setdefault(("export", repr(e)), []).append(sid[:8])
             outcomes[sid] = repr(e)
             unexported[sid] = {"mtime": src["mtime"], "size": src["size"], "v": EXPORT_V, "error": repr(e)[:300], "at": time.time()}
             continue
@@ -357,6 +360,13 @@ def sync_kind(kind, state, deadline=None, budget_end=None, max_bytes=None, progr
                 progress()
         else:  # 还没有用户发言（空对话、只有系统内容）：文件变了再看
             unexported[sid] = {"mtime": src["mtime"], "size": src["size"], "v": EXPORT_V, "empty": True}
+    for (what, err), ids in failures.items():
+        more = f" (+{len(ids) - 5})" if len(ids) > 5 else ""
+        shown = ", ".join(ids[:5]) + more
+        if what == "parse":
+            log(T(f"{kind}：{len(ids)} 个会话解析失败（{shown}）：{err}", f"{kind}: {len(ids)} session(s) failed to parse ({shown}): {err}"))
+        else:
+            log(T(f"{kind}：{len(ids)} 个会话导出失败（{shown}）：{err}", f"{kind}: {len(ids)} session(s) failed to export ({shown}): {err}"))
     if listing or list_error is None:  # 会话已经不在的，不再记着
         ids = {x["id"] for x in listing}
         for sid in [k for k in unexported if k not in ids]:
@@ -1148,9 +1158,21 @@ def launch_agent_plist(python, home):
     d = {"Label": LABEL, "ProgramArguments": [python, "-I", str(SCRIPT), "watch"],
          "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Background",
          "StandardErrorPath": str(SYNC_DIR / "watch.log")}
-    if home:
-        d["EnvironmentVariables"] = {"CROSS_AI_HOME": str(home)}
+    env = _daemon_env(home)
+    if env:
+        d["EnvironmentVariables"] = env
     return plistlib.dumps(d)
+
+
+def _daemon_env(home):
+    """后台任务的环境变量：CROSS_AI_HOME（给了才写）和安装时的 PATH。
+    launchd / systemd 默认的 PATH 很短，找不到装在 Homebrew、conda 等地方的 zstd、agy、codex。"""
+    env = {}
+    if home:
+        env["CROSS_AI_HOME"] = str(home)
+    if os.environ.get("PATH"):
+        env["PATH"] = os.environ["PATH"]
+    return env
 
 
 def _systemd_quote(s, exec_arg=False):
@@ -1164,8 +1186,8 @@ def systemd_unit(python, home):
     lines = ["[Unit]", "Description=cross-ai sync (Claude Code / Codex / Antigravity transcripts)", "",
              "[Service]", "ExecStart=" + " ".join(_systemd_quote(a, True) for a in (python, "-I", SCRIPT, "watch")),
              "Restart=always", "RestartSec=10"]
-    if home:
-        lines.append("Environment=" + _systemd_quote(f"CROSS_AI_HOME={home}"))
+    for k, v in _daemon_env(home).items():
+        lines.append("Environment=" + _systemd_quote(f"{k}={v}"))
     lines += ["", "[Install]", "WantedBy=default.target"]
     return "\n".join(lines) + "\n"
 
