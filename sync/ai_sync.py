@@ -28,7 +28,9 @@ INDEX.md 和 RECENT.md 固定用中文写，格式由 tests/golden 钉住；状�
                    ~/.claude/projects/*/memory/*.md（不含索引 MEMORY.md）；Codex $CODEX_HOME/memories/**/*.md
                    （那个目录存在时；不含 raw_memories.md）；Antigravity 没有默认。
     digest         {"claude": 路径, "agy": 路径}：每次同步写一份另外两家最近的对话和记忆的摘要（≤ 约 6 KB）。
-    inject_max_items  钩子最多附几段别家的对话（默认 3）。
+    inject_max_items  钩子最多附几段别家的对话（默认 3，0–20；0 表示只附新增的记忆和提醒）。
+    scheduled_title_prefixes  标题以这些开头的对话算自动任务（一个字符串或字符串列表）。
+写错类型的值当没写（用默认值），钩子不会因为配置出错。
 
 只读各家自己的本机记录，不联网，不碰登录信息。只用 Python 标准库（3.9+）。
 """
@@ -108,11 +110,12 @@ QUOTA_REFRESH_EVERY = 600  # watch 里最多每 10 分钟刷新一次额度缓�
 # 只缺交接卡（比如刚从 v0.1 升级）的旧会话，钩子和 watch 每次最多花这么多秒补，补不完下次接着补，
 # 免得第一次同步太久、被各家的钩子超时打断后从头再来
 CARD_BACKFILL_SECONDS = 1.5
-# 钩子里的同步（各家钩子有超时：Claude / Codex 15 秒、Antigravity 10 秒）：解析一共最多花这么多秒，
-# 比 HOOK_MAX_BYTES 大的记录和 .zst 压缩记录不在钩子里解析（几百 MB 的记录要十几秒、上 GB 内存）；
-# 没做完的交给后台的 ai_sync.py once（已经有一个在跑就不再开）
-HOOK_SYNC_SECONDS = 3.0
-HOOK_MAX_BYTES = 16 * 1024 * 1024
+# 钩子里的同步（各家钩子有超时：Claude / Codex 15 秒、Antigravity 10 秒，钩子要远远低于它）：解析一共最多花这么多秒
+# （到点之前开始的那一个还会做完，所以再留出解析一个 HOOK_MAX_BYTES 的时间，约 0.3 秒），
+# 比 HOOK_MAX_BYTES 大的记录和 .zst 压缩记录不在钩子里解析（150 MB 的记录要 9 秒、1.3 GB 内存）；
+# 没做完的交给后台的 ai_sync.py once（已经有一个在跑就不再开），下一次触发时附上
+HOOK_SYNC_SECONDS = 2.0
+HOOK_MAX_BYTES = 8 * 1024 * 1024
 STATE_SAVE_SECONDS = 2.0  # 同步途中每隔这么久存一次 state：进程被打断（钩子超时）时已经做的不白做
 FAILED_RETRY_SECONDS = 3600  # 解析 / 导出失败的会话，文件没变时隔多久再试
 AGY_TURN_GAP = 600  # Antigravity：同一句 lastUserInput 隔这么久没再出现，就当是新的一轮（用户又说了一遍同样的话）
@@ -807,6 +810,7 @@ def peer_updates(host, key, last_input=None):
             except (TypeError, ValueError):
                 return mtime > base
         state = read_json(STATE)
+        state = state if isinstance(state, dict) else {}
         items = [(k, sid, v) for k, sid, v in entries(state, PEERS[host], with_ids=True)
                  if new(f"{k}:{sid}", float(v.get("mtime") or 0))]
         mems = [m for m in recent_memories(PEERS[host], base) if new("m:" + str(m["path"]), m["mtime"])]
@@ -871,8 +875,8 @@ def peer_blocks(items):
 def health_note():
     """读不出记录的那家，每家每天在钩子里提醒一次。"""
     state = read_json(STATE)
-    health = state.get("health") or {}
-    if not health:
+    health = (state.get("health") if isinstance(state, dict) else None) or {}
+    if not isinstance(health, dict) or not health:
         return ""
     today = datetime.now().strftime("%Y-%m-%d")
     with xc.locked(HOOK_LOCK, 1.0) as ok:

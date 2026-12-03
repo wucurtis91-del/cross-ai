@@ -938,7 +938,8 @@ def cmd_statusline(args):
         record_statusline(data)
     except Exception:  # 状态栏不能因为缓存写不了就不显示
         pass
-    chain = str(xc.load_config().get("statusline_chain") or "").strip()
+    chain = xc.load_config().get("statusline_chain")
+    chain = chain.strip() if isinstance(chain, str) else ""  # 写错类型（对象、数字）当没配，不拿去当命令跑
     if chain and not os.environ.get(CHAIN_ENV) and not OURS_RE.search(chain):
         out = run_chain(chain, raw)
         if out is not None:

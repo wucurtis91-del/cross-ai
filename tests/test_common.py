@@ -7,9 +7,11 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -101,6 +103,40 @@ class CommonTest(unittest.TestCase):
             os.utime(stale, (old, old))
             with xc.locked(self.dir / "locks" / "lock", wait=0) as ok:
                 self.assertTrue(ok)  # 崩溃留下的旧锁文件不会永远卡住
+
+    def test_lock_without_fcntl_follows_the_owner_process(self):
+        """H9：没有 fcntl 时按锁文件里记的进程号判断：拿锁的进程还在，锁再旧也不抢（长时间的同步不会去刷新它）；
+        进程已经不在了（被钩子超时杀掉），马上接手，不用等 STALE_LOCK_SECONDS。"""
+        lock = self.dir / "locks" / "lock"
+        lck = lock.with_name("lock.lck")
+        lck.parent.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(xc, "fcntl", None):
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            try:
+                lck.write_text(str(child.pid))
+                old = time.time() - xc.STALE_LOCK_SECONDS - 60
+                os.utime(lck, (old, old))
+                with xc.locked(lock, wait=0.2) as ok:
+                    self.assertFalse(ok)
+                self.assertEqual(lck.read_text(), str(child.pid))
+            finally:
+                child.kill()
+                child.wait()
+            os.utime(lck, None)  # 刚写的锁文件，但进程已经不在了
+            with xc.locked(lock, wait=0) as ok:
+                self.assertTrue(ok)
+                self.assertEqual(lck.read_text(), str(os.getpid()))
+            self.assertFalse(lck.exists())
+
+    def test_config_value_helpers(self):
+        """F4：配置里的值写错类型时用默认值；0 是合法值；一个字符串也当成列表。"""
+        cfg = {"a": "three", "b": 2.5e400, "c": 0, "d": "7", "e": 99, "f": True, "g": [1], "s": "Daily", "l": ["x", 3, "", "y"]}
+        self.assertEqual([xc.cfg_int(cfg, k, 3, 0, 20) for k in "abcdefg"] + [xc.cfg_int(cfg, "missing", 3)], [3, 3, 0, 7, 20, 3, 3, 3])
+        self.assertEqual((xc.cfg_strings(cfg, "s"), xc.cfg_strings(cfg, "l"), xc.cfg_strings(cfg, "c"), xc.cfg_strings(None, "s")),
+                         (["Daily"], ["x", "y"], [], []))
+        for bad in (1, ["en"], {"x": 1}):
+            xc.write_json(xc.config_path(), {"lang": bad})
+            self.assertEqual(xc.lang(), "zh")
 
     def test_child_env_and_log(self):
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_ENTRYPOINT": "x", "CLAUDE_CODE_SESSION_ID": "s", "ANTHROPIC_BASE_URL": "u",
