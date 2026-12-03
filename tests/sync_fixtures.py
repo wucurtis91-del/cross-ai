@@ -224,8 +224,13 @@ def run_once(h: Path, sync=SYNC):
     return p.stdout
 
 
+# v0.2 起 sync 另写交接卡（cards/、HANDOFF.md），不属于 v0.1 的导出，golden 不比它们
+NOT_V01 = ("cards/", "HANDOFF.md")
+
+
 def snapshot(chats: Path):
-    return {str(p.relative_to(chats)): p.read_bytes() for p in sorted(chats.rglob("*.md"))}
+    return {str(p.relative_to(chats)): p.read_bytes() for p in sorted(chats.rglob("*.md"))
+            if not p.relative_to(chats).as_posix().startswith(NOT_V01)}
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["regen"]:
