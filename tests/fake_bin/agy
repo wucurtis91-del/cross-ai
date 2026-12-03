@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+import json, os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _common import record, REVIEW
+record("agy")
+a = sys.argv[1:]
+if a == ["--version"]:
+    print("0.0.0-fake"); sys.exit(0)
+if a[:1] == ["usage"]:
+    print("Gemini Models\tFive Hour Limit\t80%\t2026-12-03T10:00:00Z\nClaude and GPT models\tWeekly Limit\t95%\t0001-01-01T00:00:00Z")
+    sys.exit(0)
+prompt = next((x[len("--print="):] for x in a if x.startswith("--print=")), None)
+if prompt is not None:
+    if "STUB-PLEASE" in prompt:
+        resp = "I made an implementation plan. Click Proceed to continue."
+    elif "EMPTY-PLEASE" in prompt:
+        resp = ""
+    elif "完整任务说明太长" in prompt:
+        import re as _re
+        path = _re.search(r"存在 (\S+?task\.md)", prompt).group(1)
+        resp = f"FAKE-AGY read-file chars={len(open(path, encoding='utf-8').read())}"
+    elif "<output_contract>" in prompt:
+        resp = json.dumps(dict(REVIEW, findings=REVIEW["findings"] + [dict(REVIEW["findings"][0], file="other.py", title="leak")]))
+    else:
+        resp = f"FAKE-AGY mode={a[a.index('--mode') + 1] if '--mode' in a else '?'} :: {prompt.splitlines()[-1][:60]}"
+    print(json.dumps({"status": "SUCCESS", "response": resp, "conversation_id": "conv-fake-1", "usage": {"total_tokens": 42}}))
+    sys.exit(0)
+print("unknown", a, file=sys.stderr); sys.exit(2)

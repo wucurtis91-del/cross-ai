@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+import json, os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _common import record, REVIEW
+record("claude")
+a = sys.argv[1:]
+if a == ["--version"]:
+    print("9.9.9 (Claude Code fake)"); sys.exit(0)
+if a[:2] == ["auth", "status"]:
+    print(json.dumps({"loggedIn": True, "authMethod": "claude.ai"})); sys.exit(0)
+if "-p" in a:
+    prompt = sys.stdin.read()
+    if "<output_contract>" in prompt:
+        res = "Here you go:\n```json\n" + json.dumps(REVIEW) + "\n```"
+    else:
+        res = f"FAKE-CLAUDE tools={a[a.index('--tools') + 1] if '--tools' in a else 'all'} :: {prompt.splitlines()[-1][:60]}"
+    print(json.dumps({"result": res, "is_error": False, "session_id": "claude-sess-1",
+                      "modelUsage": {"fake-claude": {}}, "usage": {"input_tokens": 5, "output_tokens": 7}}))
+    sys.exit(0)
+print("unknown", a, file=sys.stderr); sys.exit(2)

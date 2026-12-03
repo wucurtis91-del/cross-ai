@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+import hashlib, json, os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _common import record, REVIEW
+record("codex")
+a = sys.argv[1:]
+if a == ["--version"]:
+    print("codex-cli 0.0.0-fake"); sys.exit(0)
+if a[:2] == ["login", "status"]:
+    print("Logged in using ChatGPT (someone@example.com)"); sys.exit(0)
+if a[:1] == ["app-server"]:
+    home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+    for line in sys.stdin:
+        msg = json.loads(line)
+        if msg.get("method") == "initialize":
+            print(json.dumps({"id": msg["id"], "result": {"userAgent": "fake"}}), flush=True)
+        elif msg.get("method") == "externalAgentConfig/import":
+            src = msg["params"]["migrationItems"][0]["details"]["sessions"][0]["path"]
+            ledger = os.path.join(home, "external_agent_session_imports.json")
+            os.makedirs(home, exist_ok=True)
+            data = json.load(open(ledger)) if os.path.exists(ledger) else {"records": []}
+            data["records"].append({"source_path": os.path.realpath(src), "imported_thread_id": "thread-fake-1",
+                                    "content_sha256": hashlib.sha256(open(src, "rb").read()).hexdigest()})
+            json.dump(data, open(ledger, "w"))
+            print(json.dumps({"id": msg["id"], "result": {}}), flush=True)
+            print(json.dumps({"method": "externalAgentConfig/import/completed", "params": {}}), flush=True)
+    sys.exit(0)
+if a[:1] == ["exec"]:
+    prompt = sys.stdin.read()
+    out = a[a.index("-o") + 1]
+    resume = a[1] == "resume"
+    if "<output_contract>" in prompt and "--output-schema" in a:
+        ans = json.dumps(REVIEW)
+    elif resume:
+        ans = f"FAKE-CODEX-RESUME {a[-2]} :: {prompt.strip()[:60]}"
+    else:
+        sb = a[a.index("-s") + 1] if "-s" in a else "?"
+        ans = f"FAKE-CODEX sandbox={sb} secret_leaked={'sk-ant-' in prompt} :: {prompt.splitlines()[-1][:60]}"
+    open(out, "w").write(ans)
+    print("model: fake-codex-model", file=sys.stderr)
+    if "--ephemeral" not in a:
+        print("session id: 11111111-2222-3333-4444-555555555555", file=sys.stderr)
+    print("tokens used\n1,234", file=sys.stderr)
+    sys.exit(0)
+print("unknown", a, file=sys.stderr); sys.exit(2)
