@@ -8,11 +8,13 @@ card = {kind, id, title, cwd, branch, updated, goal, latest_ask, status, files, 
         transcript, resume, automated}
     goal：第一句像样的用户发言（≤200 字）；latest_ask：最后一句用户发言（和 goal 是同一句时为空）；
     status：助手最后一段文字（≤600 字）；files：改过的文件（去重，在 cwd 里的写相对路径，最多 15 个，
-    files_more 是没列出来的个数）；commands：最后 5 条命令；todos：最后一份待办清单里没做完的
+    files_more 是没列出来的个数；临时目录、草稿区里的不算，见 is_scratch_path）；commands：最后 5 条命令
+    （家目录在引号外写成 ~、引号里写成 $HOME；很长的纯变量赋值行只留变量名）；todos：最后一份待办清单里没做完的
     [{text, status}]；updated：最后活动时间（UTC）。卡片是纯 JSON，可以存盘再渲染。
 """
 import os
 import re
+import shlex
 from datetime import datetime, timezone
 
 import xai_common as xc
@@ -33,6 +35,16 @@ FILES_MAX, COMMANDS_MAX, COMMAND_LEN, TODOS_MAX, TODO_LEN, PATH_SHOW = 15, 5, 20
 # 第一句是这些（寒暄、催促）时，目标往后找
 TRIVIAL = {"hi", "hello", "hey", "yo", "ok", "okay", "yes", "no", "continue", "go", "go on", "thanks", "thank you",
            "你好", "您好", "在吗", "在不在", "继续", "继续吧", "好", "好的", "嗯", "是", "对", "谢谢", "开始", "开始吧"}
+# 「改过的文件」不列这些地方：临时目录（外加 $TMPDIR）和各家的草稿区
+TEMP_ROOTS = ("/tmp", "/private/tmp", "/var/folders", "/private/var/folders")
+SCRATCH_MARKS = ("/scratchpad/", "scratch-workspaces")
+# 「最近跑的命令」里超过这么长、又只有变量赋值的行（export TOKEN=很长的值）只留变量名
+ASSIGN_LONG = 80
+ASSIGN_RE = re.compile(r"^[A-Za-z_]\w*=")
+ASSIGN_KEYWORDS = ("export", "local", "readonly", "declare", "typeset")
+ASSIGN_START_RE = re.compile(r"^\s*((?:(?:%s)\s+(?:-\w+\s+)*)?[A-Za-z_]\w*)=" % "|".join(ASSIGN_KEYWORDS))
+_WORD_BREAK = " \t\n;|&(<>"  # 家目录跟在这些字符后面（又不在引号里）是词首，可以写成 ~
+_MID_WORD = "=:,"  # 跟在这些字符后面是词中间（--file=…、PATH=…:…），只能写成 $HOME
 
 # 渲染时放不下就一级一级缩：进展、目标、要求的字数，文件 / 命令 / 待办的条数，每条命令的字数
 _LEVELS = (
@@ -132,8 +144,76 @@ def _is_trivial(text):
 
 
 def _home_to_tilde(text):
-    h = str(xc.home())
-    return str(text or "").replace(h + "/", "~/") if h not in ("", "/") else str(text or "")
+    """命令里的家目录换掉（短一点，也不把用户名带出去），但换完还得能照着运行：
+    不在引号里、又在词首的写成 ~；双引号里、或者在词中间（--file=…、PATH=…:…）的写成 $HOME（~ 在那里不会展开）；
+    单引号里的保持原样。"""
+    text, h = str(text or ""), str(xc.home()).rstrip("/")
+    if not h or h not in text:
+        return text
+    out, i, n, quote, word_start = [], 0, len(text), None, True
+    while i < n:
+        c = text[i]
+        prev = text[i - 1] if i else " "
+        if (quote != "'" and text.startswith(h, i) and (i + len(h) == n or text[i + len(h)] in "/\"'" + _WORD_BREAK + ")")
+                and (prev in _WORD_BREAK + _MID_WORD or prev in "\"'")):
+            out.append("~" if quote is None and word_start else "$HOME")
+            i += len(h)
+            word_start = False
+            continue
+        if c == "\\" and quote != "'" and i + 1 < n:
+            out.append(text[i:i + 2])
+            i += 2
+            word_start = False
+            continue
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in "'\"":
+            quote = c
+        out.append(c)
+        word_start = quote is None and c in _WORD_BREAK
+        i += 1
+    return "".join(out)
+
+
+def _assignment_only(line):
+    """一行里只有变量赋值（可以带 export 之类）时返回只留变量名的写法（export A=… B=…），否则返回 None。"""
+    try:
+        words = shlex.split(line)
+    except ValueError:  # 引号没配对：值多半续到了下一行，只看开头
+        m = ASSIGN_START_RE.match(line)
+        return m.group(1) + "=…" if m else None
+    head = []
+    while words and (words[0] in ASSIGN_KEYWORDS or (head and words[0].startswith("-"))):
+        head.append(words.pop(0))
+    if not words or not all(ASSIGN_RE.match(w) for w in words):
+        return None
+    return " ".join(head + [w.split("=", 1)[0] + "=…" for w in words])
+
+
+def collapse_assignments(cmd):
+    """很长的纯变量赋值行（export TOKEN=一长串、PATH=…）只留变量名，别的行不动。"""
+    lines = str(cmd or "").split("\n")
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if len(s) > ASSIGN_LONG and ASSIGN_START_RE.match(s):
+            short = _assignment_only(s)
+            if short:
+                lines[i] = short
+    return "\n".join(lines)
+
+
+def is_scratch_path(p):
+    """临时目录（/tmp、/var/folders、$TMPDIR……）或草稿区（…/scratchpad/…、scratch-workspaces）里的文件。
+    家目录里的不算临时目录（只有家目录本身放在临时目录里时才会碰到，比如容器和测试），草稿区照样算。"""
+    p = str(p or "").replace("\\", "/")
+    if any(m in p for m in SCRATCH_MARKS):
+        return True
+    h = str(xc.home()).rstrip("/")
+    if h and (p == h or p.startswith(h + "/")):
+        return False
+    roots = list(TEMP_ROOTS) + [os.environ.get("TMPDIR") or ""]
+    return any(r and (p == r or p.startswith(r + "/")) for r in (x.rstrip("/") for x in roots))
 
 
 def _rel(path, cwd):
@@ -167,10 +247,14 @@ def build_card(session, transcript=None):
     for t in turns:
         for tool in t.get("tools") or []:
             for p in tool.get("paths") or []:
+                full = os.path.join(cwd, p) if cwd and os.path.isabs(cwd) and not os.path.isabs(str(p)) else str(p)
+                if is_scratch_path(full):  # 临时文件、草稿区：接手的人用不上
+                    continue
                 r = _rel(p, cwd)
                 files.pop(r, None)  # 最近改过的排到后面
                 files[r] = True
-            cmd = _cut(_home_to_tilde(tool.get("command")), COMMAND_LEN) if tool.get("command") else ""
+            cmd = tool.get("command")
+            cmd = _cut(_home_to_tilde(collapse_assignments(cmd)), COMMAND_LEN) if cmd else ""
             if cmd and (not commands or commands[-1] != cmd):
                 commands.append(cmd)
             if tool.get("todos") is not None:

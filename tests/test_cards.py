@@ -153,6 +153,48 @@ class CardsTest(unittest.TestCase):
         self.assertEqual(xcards.reply_text("[tool] Bash: ls\nDone.\n\n(Handoff summary, compiled by cross-ai from the X transcript; …)\n## c"),
                          "Done.")
 
+    def test_scratch_and_temp_files_are_not_listed(self):
+        home = str(self.home)
+        os.environ["TMPDIR"] = "/custom/tmpdir/"
+        try:
+            paths = ["/tmp/x.py", "/private/tmp/claude-501/s/scratchpad/notes.md", "/var/folders/ab/T/y.txt",
+                     "/private/var/folders/ab/T/z.txt", "/custom/tmpdir/w.txt",
+                     f"{home}/Library/Application Support/Claude/scratch-workspaces/abc/draft.py",
+                     "/w/proj/real.py", "rel/c.py", "/tmpfoo/kept.py", f"{home}/notes/kept.md"]
+            c = xcards.build_card(session([turn("user", "改文件"), turn("assistant", "", [tool(paths=paths)])]))
+            self.assertEqual(c["files"], ["real.py", "rel/c.py", "/tmpfoo/kept.py", "~/notes/kept.md"])
+            self.assertEqual(c["files_more"], 0)
+            # 会话本身就在临时目录里：相对路径也按完整路径判断
+            tmp = xcards.build_card(session([turn("assistant", "", [tool(paths=["a.py", "/w/x.py"])])], cwd="/tmp/play"))
+            self.assertEqual(tmp["files"], ["/w/x.py"])
+        finally:
+            os.environ.pop("TMPDIR", None)
+        self.assertFalse(xcards.is_scratch_path(f"{home}/proj/a.py"))  # 家目录在临时目录里（测试、容器）也不算临时
+        self.assertTrue(xcards.is_scratch_path(f"{home}/x/scratchpad/a.py"))
+
+    def test_home_in_commands_respects_quotes(self):
+        h = str(self.home)
+        cmds = [f"cat {h}/notes/a.md", f'cat "{h}/My Docs/a.md"', f"cat '{h}/x'", f"tool --file={h}/a",
+                f"PATH={h}/bin:{h}/.local/bin make", f"ls /data{h}/x", f"cd {h} && ls", f"ls {h}x/y"]
+        c = xcards.build_card(session([turn("assistant", "", [tool(command=x) for x in cmds])]))
+        got = [xcards._home_to_tilde(x) for x in cmds]
+        self.assertEqual(got, ["cat ~/notes/a.md", 'cat "$HOME/My Docs/a.md"', f"cat '{h}/x'", "tool --file=$HOME/a",
+                               "PATH=$HOME/bin:$HOME/.local/bin make", f"ls /data{h}/x", "cd ~ && ls", f"ls {h}x/y"])
+        self.assertEqual(c["commands"], got[-5:])
+        rendered = xcards.render_card(c)
+        self.assertNotIn('"~', rendered)
+        self.assertNotIn("'~", rendered)
+
+    def test_long_assignment_only_lines_are_collapsed(self):
+        long_val = "a" * 120
+        cmds = [f"export API_TOKEN={long_val}", f'A="{long_val}" B=2', f"declare -x FOO='{long_val}'",
+                f"PYTHONPATH=/{long_val} python3 run.py", "X=short", f"echo start\nexport BIG={long_val}\nmake"]
+        c = xcards.build_card(session([turn("assistant", "", [tool(command=x) for x in cmds])]))
+        self.assertEqual(c["commands"], ["A=… B=…", "declare -x FOO=…", xcards._cut(f"PYTHONPATH=/{long_val} python3 run.py", 200),
+                                         "X=short", "echo start export BIG=… make"])
+        self.assertEqual(xcards.collapse_assignments(f"export API_TOKEN={long_val}"), "export API_TOKEN=…")
+        self.assertEqual(xcards.collapse_assignments(f'K="unterminated {long_val}\nrest"'), 'K=…\nrest"')
+
     def test_updated_falls_back_to_mtime(self):
         c = xcards.build_card(session([], end="", mtime=1796000000))
         self.assertEqual(c["updated"], "2026-11-30 00:53 UTC")
