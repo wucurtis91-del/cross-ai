@@ -96,11 +96,13 @@ cross-ai ask --to agy --allow-cmd "git log" --allow-cmd pytest "这个测试为�
 
 | | 只读（默认） | `--write` |
 |---|---|---|
-| Codex | `codex exec -s read-only --ephemeral` | `-s workspace-write` |
-| Claude Code | `claude -p --tools Read,Grep,Glob --no-session-persistence --strict-mcp-config --disable-slash-commands` | `--permission-mode acceptEdits` |
+| Codex | `codex exec -s read-only --ephemeral`，再用 `-c` 关掉 apps、浏览器、操作电脑、插件和这次会启动的每个 MCP 服务器 | `-s workspace-write` |
+| Claude Code | `claude -p --tools Read,Grep,Glob --no-session-persistence --strict-mcp-config --disable-slash-commands --setting-sources user` | `--permission-mode acceptEdits` |
 | Antigravity | `agy --mode plan --sandbox --print=…` | `--mode accept-edits` |
 
-`--allow-cmd`：只匹配命令的开头，按词比（`git log` 也放行 `git log --oneline`）。Antigravity 得到一次性的 `--settings '{"permissions":{"allow":["command(git log)"]}}'`，Claude 得到 `--allowedTools "Bash(git log:*)"`（只读时再加 `--tools Read,Grep,Glob,Bash --permission-mode dontAsk`：没放行的直接拒绝）；Codex 的只读沙箱本来就能跑只读命令，这个选项对它不起作用。只读模式下拒绝能改文件或跑任意代码的开头：`rm`、`mv`、`cp`、`sed`、`awk`、`find`、`tee`、`xargs`、`env`、各种 shell 和解释器（`python`、`node` 等）、会改东西的 git 子命令（`push`、`commit`、`reset`、`checkout`、`clean`、`branch`、`config` 等）、`git` 后面直接跟选项的，以及含 `>` `;` `&` `|` 反引号 `$(` 的。任何模式下都拒绝含括号、`*`、换行的（会把放行规则弄坏）。这只挡明显的写法，不是沙箱；真正的保护是各家自己的只读模式。
+只读时 Claude 不读项目和本地设置（`--setting-sources user`）：`-p` 不弹信任提示，不受信任的仓库里 `.claude/settings.json` 的钩子会照跑、`permissions.allow` 会放宽命令。加了 `--allow-cmd` 时用 `--restricted`（新版 Claude Code 才有），连你自己的设置文件也不读，只认 cross-ai 给的放行规则；登录要用的 `env` 和 `apiKeyHelper` 由 cross-ai 转交。Codex 的 `-s read-only` 只管模型跑的 shell 命令，所以 cross-ai 另外关掉能对外做事的工具：先跑一次 `codex mcp list --json`（不花额度）看这次会启动哪些服务器，逐个 `-c mcp_servers.<名字>.enabled=false`。
+
+`--allow-cmd`：只匹配命令的开头，按词比、不分大小写（`git log` 也放行 `git log --oneline`；macOS 上 `RM` 就是 `rm`）。Antigravity 得到一次性的 `--settings '{"permissions":{"allow":["command(git log)"]}}'`，Claude 得到 `--allowedTools "Bash(git log:*)"`（只读时再加 `--tools Read,Grep,Glob,Bash --permission-mode dontAsk`：没放行的直接拒绝）；Codex 的只读沙箱本来就能跑只读命令，这个选项对它不起作用。只读模式下拒绝能改文件或跑任意代码的开头：`rm`、`mv`、`cp`、`sed`、`awk`、`find`、`tee`、`xargs`、`env`、各种 shell 和解释器（`python`、`node` 等）、替别的命令跑的包装命令（`command`、`nice`、`timeout`、`xcrun`、`npx`、`uv run` 等）、以 `VAR=值` 开头的、会改东西的 git 子命令（`push`、`commit`、`reset`、`checkout`、`clean`、`branch`、`config` 等）、`git` 后面直接跟选项的，以及含 `>` `;` `&` `|` 反引号 `$(` 的。任何模式下都拒绝含括号、`*`、换行的（会把放行规则弄坏）。这只挡明显的写法，不是沙箱；真正的保护是各家自己的只读模式。
 
 输出：问一家时回答直接打在标准输出，最后一行（标准错误）是「哪家 · 模型 · 秒数 · token」；问几家时每家一节。调用前标准错误里先有一行「预计花费」：每家启动开销（Antigravity 约 3 万、Claude 约 5 万、Codex 约 1.5 万 token）加问题字数 ÷ 3，只是量级。估算和对方报的实际用量都记在 `~/.cross-ai/calls.jsonl`（不记问题原文）。全部失败时退出码 1。
 

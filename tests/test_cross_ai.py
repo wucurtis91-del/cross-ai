@@ -17,6 +17,13 @@ SCRIPT = ROOT / "skills" / "cross-ai" / "scripts" / "cross_ai.py"
 FAKE_BIN = ROOT / "tests" / "fake_bin"
 
 
+def is_mcp_call(argv):
+    """去掉前面的 -c K=V 以后是不是 mcp 子命令。"""
+    while argv[:1] == ["-c"] and len(argv) >= 2:
+        argv = argv[2:]
+    return argv[:1] == ["mcp"]
+
+
 class CrossAITest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -39,11 +46,13 @@ class CrossAITest(unittest.TestCase):
             self.assertEqual(p.returncode, check, f"stdout={p.stdout}\nstderr={p.stderr}")
         return p
 
-    def calls(self, name=None):
+    def calls(self, name=None, mcp=False):
+        """假命令行被调用的记录。默认不含 mcp 子命令（只读调用 Codex 前会先跑一次 codex -c … mcp list --json）；
+        mcp=True 只看 mcp 子命令。"""
         if not self.log.exists():
             return []
         rows = [json.loads(l) for l in self.log.read_text().splitlines()]
-        return [r for r in rows if name is None or r["bin"] == name]
+        return [r for r in rows if (name is None or r["bin"] == name) and is_mcp_call(r["argv"]) == mcp]
 
     # ---------------------------------------------------------------- ask
     def test_ask_codex_read_only_by_default(self):

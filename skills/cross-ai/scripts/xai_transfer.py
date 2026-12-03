@@ -557,29 +557,32 @@ def _after_note(src):
              f"This copies the conversation so far; anything said later in {APPS[src]} will not follow.")
 
 
-def _redact_json(v):
-    """JSON 值里所有字符串隐去密钥（键名不动）。"""
+def _redact_json(v, ids=None):
+    """JSON 值里所有字符串隐去密钥（键名不动）。ids：{旧会话 ID: 新会话 ID}，sessionId 字段照它换掉。"""
     if isinstance(v, str):
         return xc.redact(v)
     if isinstance(v, list):
-        return [_redact_json(x) for x in v]
+        return [_redact_json(x, ids) for x in v]
     if isinstance(v, dict):
-        return {k: _redact_json(x) for k, x in v.items()}
+        return {k: (ids[x] if k == "sessionId" and ids and isinstance(x, str) and x in ids else _redact_json(x, ids))
+                for k, x in v.items()}
     return v
 
 
-def redacted_claude_copy(path):
+def redacted_claude_copy(path, new_sid=None):
     """Claude Code 记录里有疑似密钥时，返回隐去了密钥的全文（逐行解析、只改字符串的值，格式照旧是 JSONL）；
-    没有密钥返回 None（直接导入原文件）。解析不了的行原样隐去后保留。"""
+    没有密钥返回 None（直接导入原文件）。解析不了的行原样隐去后保留。
+    new_sid：副本用的新会话 ID（副本的文件名），记录里的 sessionId 一起换成它，和文件名对得上。"""
     raw = Path(path).read_text(encoding="utf-8", errors="replace")
     if not xc.SECRET_RE.search(raw):
         return None
+    ids = {Path(path).stem: new_sid} if new_sid else None
     out = []
     for line in raw.split("\n"):
         if not line.strip():
             continue
         try:
-            out.append(json.dumps(_redact_json(json.loads(line)), ensure_ascii=False, separators=(",", ":")))
+            out.append(json.dumps(_redact_json(json.loads(line), ids), ensure_ascii=False, separators=(",", ":")))
         except ValueError:
             out.append(xc.redact(line))
     return "\n".join(out) + "\n"
@@ -614,12 +617,13 @@ def to_codex(src, listing, session, cwd, args):
                     f"(dry run) Would import {_summary_line(session)} into Codex, working directory {cwd}."))
             return
         note(T(f"把 Claude 对话 {path.stem} 导入 Codex……", f"Importing Claude session {path.stem} into Codex…"))
-        clean = redacted_claude_copy(path)
+        copy_sid = str(uuid.uuid4())
+        clean = redacted_claude_copy(path, copy_sid)
         if clean is None:
             tid = codex_import(path, cwd)
-        else:  # 有疑似密钥：导入隐去了密钥的副本，原记录不动
+        else:  # 有疑似密钥：导入隐去了密钥的副本（换了会话 ID，和原记录分开），原记录不动
             note(T("记录里有疑似密钥，导入的是隐去了密钥的副本。", "The transcript contains likely secrets; importing a redacted copy."))
-            with transient_claude_session(cwd, clean) as f:
+            with transient_claude_session(cwd, clean, copy_sid) as f:
                 tid = codex_import(f, cwd)
         source = str(path)
     else:  # Antigravity：先合成 Claude Code 格式，再走官方导入

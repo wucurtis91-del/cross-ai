@@ -76,6 +76,10 @@ WRITE_CMDS = (
     "busybox", "open", "launchctl", "systemd-run", "runuser", "fakeroot", "firejail", "parallel", "entr", "trap",
     "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "python", "python3", "node", "deno", "bun", "ruby",
     "perl", "php", "osascript", "pwsh", "powershell", "cmd",
+    # 包管理器 / 环境管理器里「替你跑任意命令」的写法（npm test、cargo test 这类跑项目自己脚本的照样放行）
+    "npx", "bunx", "pnpx", "uvx", "pipx", "npm exec", "npm x", "pnpm exec", "pnpm dlx", "yarn exec", "yarn dlx",
+    "uv run", "uv tool run", "poetry run", "pipenv run", "conda run", "mamba run", "micromamba run", "mise exec",
+    "mise x", "asdf exec", "direnv exec", "nix run", "nix shell", "nix develop", "nix-shell", "devbox run", "ssh",
     "git push", "git commit", "git reset", "git checkout", "git clean", "git restore", "git switch", "git stash",
     "git rebase", "git merge", "git pull", "git apply", "git am", "git cherry-pick", "git revert", "git rm", "git mv",
     "git branch", "git tag", "git config", "git worktree", "git update-ref",
@@ -187,34 +191,61 @@ def _cmd_list(allow):
 
 # ---------------------------------------------------------------- 三家的调用
 
-# 只读调用 Codex 时关掉的功能：-s read-only 只管模型生成的 shell 命令，管不到这些能对外做事的工具
-CODEX_READONLY_FEATURES = ("apps", "browser_use", "computer_use")
-CODEX_MCP_HEADER_RE = re.compile(r"^\s*\[\s*mcp_servers\.(\"?)([A-Za-z0-9_-]+)\1\s*\]\s*(?:#.*)?$", re.M)
+# 只读调用 Codex 时关掉的功能：-s read-only 只管模型生成的 shell 命令，管不到这些能对外做事的工具：
+# ChatGPT apps、浏览器、操作电脑、插件（插件自带的 MCP 服务器只能这样关）、本机自动化、替 skill 装 MCP 依赖
+CODEX_READONLY_FEATURES = ("apps", "browser_use", "browser_use_external", "in_app_browser", "computer_use",
+                           "plugins", "remote_plugin", "in_app_local_automation", "skill_mcp_dependency_install")
+CODEX_MCP_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")  # Codex 允许的服务器名
+# 读不了 `codex mcp list` 时的退路：$CODEX_HOME/config.toml 里的 [mcp_servers.名字] / [mcp_servers.名字.env] 小节头
+CODEX_MCP_HEADER_RE = re.compile(r"^\s*\[\s*mcp_servers\s*\.\s*(\"?)([A-Za-z0-9_-]+)\1\s*[\].]", re.M)
 
 
-def codex_mcp_names(cwd=None):
-    """Codex 配置里的 MCP 服务器名（$CODEX_HOME/config.toml，再加工作目录的 .codex/config.toml）。
-    只按 [mcp_servers.名字] 小节头找，不用 tomllib（3.9 没有）；名字只认 Codex 允许的字母、数字、- 和 _。"""
-    names = []
-    for f in [xc.codex_home() / "config.toml"] + ([Path(cwd) / ".codex" / "config.toml"] if cwd else []):
+def codex_feature_overrides():
+    """-c features.X=false（等同 --disable X，但旧版 Codex 不认识的功能名只是忽略；--disable 会直接报错）。"""
+    return [x for f in CODEX_READONLY_FEATURES for x in ("-c", f"features.{f}=false")]
+
+
+def _codex_config_mcp_names():
+    """$CODEX_HOME/config.toml 里的 MCP 服务器名（有 tomllib 就用，没有就按小节头找）。"""
+    try:
+        text = (xc.codex_home() / "config.toml").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    try:
+        import tomllib  # Python 3.11+
+        servers = tomllib.loads(text).get("mcp_servers")
+        names = list(servers) if isinstance(servers, dict) else []
+    except Exception:  # 没有 tomllib（3.9 / 3.10）或解析不了
+        names = [m.group(2) for m in CODEX_MCP_HEADER_RE.finditer(text)]
+    return list(dict.fromkeys(n for n in names if isinstance(n, str) and CODEX_MCP_NAME_RE.match(n)))
+
+
+def codex_mcp_names(exe, cwd, overrides=()):
+    """这次调用里 Codex 会启动的 MCP 服务器名。
+
+    问 `codex mcp list --json`（不花额度；带上同样的 -c、在同一个目录里跑，所以项目自己的 .codex/config.toml
+    只在 Codex 信任这个项目、真的会读它时才算进来）。只能列 Codex 真的有的名字：给不存在的名字写
+    -c mcp_servers.X.enabled=false 会让 Codex 报「invalid transport」、整个调用失败。插件自带的服务器由
+    features.plugins=false 关掉（overrides 里有），所以列出来的只剩配置文件里的。问不到就退回 $CODEX_HOME/config.toml。"""
+    try:
+        p = run([exe, *overrides, "mcp", "list", "--json"], None, child_env(), cwd, 20)
+    except OSError:
+        p = None
+    if p is not None and p.returncode == 0:
         try:
-            text = f.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        for m in CODEX_MCP_HEADER_RE.finditer(text):
-            if m.group(2) not in names:
-                names.append(m.group(2))
-    return names
+            rows = json.loads(p.stdout)
+        except ValueError:
+            rows = None
+        if isinstance(rows, list):
+            names = [r.get("name") for r in rows if isinstance(r, dict) and r.get("enabled", True) is not False]
+            return list(dict.fromkeys(n for n in names if isinstance(n, str) and CODEX_MCP_NAME_RE.match(n)))
+    return _codex_config_mcp_names()
 
 
-def codex_readonly_overrides(cwd):
-    """只读调用 Codex 时加的 -c：关掉 apps / 浏览器 / 操作电脑，停用配置里的每个 MCP 服务器。
-    写成 -c features.X=false（等同 --disable X；旧版 Codex 不认识的功能名只是忽略，不会报错）。
-    Codex 插件自带的 MCP 服务器不在 config.toml 里，管不到。"""
-    out = []
-    for f in CODEX_READONLY_FEATURES:
-        out += ["-c", f"features.{f}=false"]
-    for name in codex_mcp_names(cwd):
+def codex_readonly_overrides(exe, cwd):
+    """只读调用 Codex 时加的 -c：关掉上面那些功能，停用这次会启动的每个 MCP 服务器。"""
+    out = codex_feature_overrides()
+    for name in codex_mcp_names(exe, cwd, out):
         out += ["-c", f"mcp_servers.{name}.enabled=false"]
     return out
 
@@ -283,7 +314,7 @@ def run_codex(prompt, o):
         if o.schema:
             cmd += ["--output-schema", str(o.schema)]
         if not o.write:  # 只读：沙箱只管 shell 命令，MCP 服务器、apps、浏览器和操作电脑的工具另外关掉
-            cmd += codex_readonly_overrides(o.cwd)
+            cmd += codex_readonly_overrides(exe, o.cwd)
         cmd += ([o.resume] if o.resume else []) + ["-"]
         p = run(cmd, prompt, child_env(), o.cwd, o.timeout)
         if p is None:

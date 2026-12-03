@@ -21,6 +21,9 @@ if a[:1] == ["app-server"]:
                 with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as f:
                     f.write(json.dumps({"bin": "codex-import", "argv": [], "path": src, "cwd": sess.get("cwd"),
                                         "title": sess.get("title"), "content": open(src, encoding="utf-8").read()}) + "\n")
+            if os.environ.get("FAKE_CODEX_ON_IMPORT"):  # 导入的同时跑一条命令（测试：这时恰好有一次同步）
+                import subprocess
+                subprocess.run(os.environ["FAKE_CODEX_ON_IMPORT"], shell=True, stdout=subprocess.DEVNULL)
             print(json.dumps({"id": msg["id"], "result": {"importId": "imp-1"}}), flush=True)
             # 和真的 Codex 一样：只导入 ~/.claude/projects 里的会话，别处的报 session_not_detected
             projects = os.path.realpath(os.path.join(os.path.expanduser("~"), ".claude", "projects"))

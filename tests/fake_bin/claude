@@ -36,6 +36,7 @@ if "-p" in a:
         res = "Here you go:\n```json\n" + json.dumps(REVIEW) + "\n```"
     else:
         res = (f"FAKE-CLAUDE tools={tools}" + (f" allowed={'|'.join(allowed)}" if allowed else "")
+               + "".join(f" env[{k}]={os.environ.get(k)}" for k in os.environ.get("FAKE_ECHO_ENV", "").split(",") if k)
                + f" :: {prompt.splitlines()[-1][:60]}")
     print(json.dumps({"result": res, "is_error": False, "session_id": "claude-sess-1",
                       "modelUsage": {"fake-claude": {}}, "usage": {"input_tokens": 5, "output_tokens": 7}}))
