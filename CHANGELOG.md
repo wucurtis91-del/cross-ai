@@ -1,5 +1,11 @@
 # 更新记录 / Changelog
 
+## 未发布 / Unreleased
+
+- 交接卡的「没做完的待办」跟得上 Claude 桌面版的增量计划更新（`advance`、`done` / `start`，收尾的 `wrap_up` 全部打勾），不再停在第一次发的清单上；卡片格式版本加一，旧卡片下次同步时重新生成。
+- Handoff cards now follow the Claude desktop app's incremental plan updates (`advance`, `done` / `start`, and `wrap_up` checking everything off) instead of freezing on the first list; card format version bumped so old cards are rebuilt on the next sync.
+- 测试：假 `agy` 的重置时间挪到 2099 年，文字版额度测试不会再过期失败。/ Tests: the fake `agy` reset time moved to 2099 so the text quota test can't expire.
+
 ## 0.2.0 (2026-12-03)
 
 **中文**

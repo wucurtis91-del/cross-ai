@@ -23,6 +23,7 @@ tool = {name, summary, summary_en, paths: [..], command: str | None, todos: [{te
     summary：一行说明（如「Bash：List files」，导出的 Markdown 用它）；summary_en：同一句的英文写法（「Bash: List files」，
     英文模式下 transfer 用）；paths：这次调用写入 / 修改的文件（只读的不算）；
     command：执行的命令行；todos：这次调用给出的完整待办清单，status 统一为 pending / in_progress / completed；
+    todo_ops（可能没有）：Claude 桌面版对上一份清单的增量更新（见 plan_ops / apply_todo_ops）；
     shown：v0.1 的 Markdown 导出里有没有这一行（没有的只用来提取路径和待办，导出时不显示）。
 
 只读各家自己的本机记录，不联网。只用 Python 标准库（3.9+）。
@@ -134,6 +135,50 @@ def todos_from(items):
         text = xc.redact(re.sub(r"\s+", " ", str(text)).strip())
         if text:
             out.append({"text": text, "status": _STATUS.get(str(status or "").strip().lower(), "pending")})
+    return out
+
+
+def _step_numbers(v):
+    return [int(x) for x in v if isinstance(x, (int, float)) and not isinstance(x, bool)] if isinstance(v, list) else []
+
+
+def plan_ops(inp):
+    """Claude 桌面版 update_plan 的增量写法 -> {advance?, done?, start?}（步骤号从 1 开始）；不是增量返回 None。"""
+    ops = {}
+    if inp.get("advance") is True:
+        ops["advance"] = True
+    done = _step_numbers(inp.get("done"))
+    if done:
+        ops["done"] = done
+    start = _step_numbers([inp.get("start")])
+    if start:
+        ops["start"] = start[0]
+    return ops or None
+
+
+def apply_todo_ops(todos, ops):
+    """把增量更新套到上一份清单上，返回新清单（不改原来的）。
+    advance：进行中的那步做完，下一个没开始的开始；done / start：按步骤号；finish：全部做完（桌面版 wrap_up）。"""
+    if not todos or not ops:
+        return todos
+    out = [dict(t) for t in todos]
+    if ops.get("finish"):
+        return [dict(t, status="completed") for t in out]
+    if ops.get("advance"):
+        cur = next((i for i, t in enumerate(out) if t["status"] == "in_progress"), None)
+        if cur is not None:
+            out[cur]["status"] = "completed"
+        nxt = next((i for i, t in enumerate(out) if t["status"] == "pending" and (cur is None or i > cur)), None)
+        if nxt is None:
+            nxt = next((i for i, t in enumerate(out) if t["status"] == "pending"), None)
+        if nxt is not None:
+            out[nxt]["status"] = "in_progress"
+    for n in ops.get("done") or []:
+        if 1 <= n <= len(out):
+            out[n - 1]["status"] = "completed"
+    n = ops.get("start")
+    if n and 1 <= n <= len(out):
+        out[n - 1]["status"] = "in_progress"
     return out
 
 
@@ -351,12 +396,20 @@ def _claude_tool(c):
     key = CLAUDE_EDIT_TOOLS.get(name)
     paths = [inp.get(key)] if key and isinstance(inp.get(key), str) else []
     command = inp.get("command") if name in CLAUDE_SHELL_TOOLS and isinstance(inp.get("command"), str) else None
-    todos = None
+    todos, ops = None, None
+    lname = str(name).lower()
     if name == "TodoWrite":
         todos = todos_from(inp.get("todos"))
-    elif str(name).lower().endswith("update_plan"):
+    elif lname.endswith("update_plan"):
         todos = todos_from(next((inp[k] for k in ("items", "plan", "todos") if isinstance(inp.get(k), list)), None))
-    return _tool(name, f"{name}：{desc}", paths, command, todos)
+        if todos is None:  # 桌面版只发增量：{"advance": true} / {"done": [2], "start": 4}
+            ops = plan_ops(inp)
+    elif lname.endswith("ccd_turn__wrap_up"):  # 桌面版收尾时把清单全部打勾
+        ops = {"finish": True}
+    t = _tool(name, f"{name}：{desc}", paths, command, todos)
+    if ops:
+        t["todo_ops"] = ops
+    return t
 
 
 def _claude_segments(content, role):

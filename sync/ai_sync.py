@@ -94,7 +94,7 @@ set_data_home()
 KINDS = xt.KINDS
 DIRS = {"Claude": "claude", "Codex": "codex", "Antigravity": "antigravity"}
 EXPORT_V = 2  # 导出改了就加一，下次同步全部重新导出（2：标题也隐去密钥——标题常常就是第一句话）
-CARD_V = 2  # 交接卡格式改了就加一，下次同步会重新生成（2：不列临时文件，命令里的家目录按引号处理）
+CARD_V = 3  # 交接卡格式改了就加一，下次同步会重新生成（2：不列临时文件，命令里的家目录按引号处理；3：认桌面版增量更新的待办）
 HOOK_CARDS, HOOK_CARD_BUDGET, HOOK_CARD_MIN = 2, 2500, 300  # 钩子最多附 2 张卡，合计不超过 2500 字
 HOOK_MEMORIES = 3  # 钩子最多附几条别家新增的记忆
 MEMORY_RECENT_HOURS = 48  # RECENT.md 和摘要文件里列最近多久新增的记忆

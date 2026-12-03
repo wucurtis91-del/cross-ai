@@ -259,6 +259,8 @@ def build_card(session, transcript=None):
                 commands.append(cmd)
             if tool.get("todos") is not None:
                 todos = tool["todos"]
+            elif tool.get("todo_ops"):
+                todos = xt.apply_todo_ops(todos, tool["todo_ops"])
     files = list(files)
     open_todos = [{"text": _cut(x.get("text"), TODO_LEN), "status": x.get("status") or "pending"}
                   for x in todos or [] if x.get("status") != "completed"]

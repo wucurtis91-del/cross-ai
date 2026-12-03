@@ -133,6 +133,20 @@ class CardsTest(unittest.TestCase):
         cleared = xcards.build_card(session([turn("assistant", "", [tool(todos=[{"text": "x", "status": "pending"}]), tool(todos=[])])]))
         self.assertEqual(cleared["todos"], [])  # 清单被清空了
 
+    def test_desktop_plan_increments_follow_through(self):
+        # 桌面版：整份清单 -> advance -> done/start，卡片要跟到最新；wrap_up 之后没有没做完的
+        def ct(name, inp):
+            return xt._claude_tool({"type": "tool_use", "name": name, "input": inp})
+        items = [{"content": c, "status": "in_progress" if i == 0 else "pending"} for i, c in enumerate(["查", "改", "测", "报"])]
+        steps = [ct("mcp__ccd_turn__update_plan", {"items": items, "scope": "first_task"}),
+                 ct("mcp__ccd_turn__update_plan", {"advance": True}),
+                 ct("mcp__ccd_turn__update_plan", {"done": [2], "start": 4})]
+        c = xcards.build_card(session([turn("user", "修一下"), turn("assistant", "", steps)], kind="Claude"))
+        self.assertEqual(c["todos"], [{"text": "测", "status": "pending"}, {"text": "报", "status": "in_progress"}])
+        done = xcards.build_card(session([turn("user", "修一下"), turn("assistant", "", steps + [ct("mcp__ccd_turn__wrap_up", {"recap": "好了"})])],
+                                         kind="Claude"))
+        self.assertEqual(done["todos"], [])
+
     def test_session_written_by_transfer(self):
         # xai_transfer 合成的会话：说明自成一段（或整条就是说明），工具压成「[工具] …」行，最后附交接卡
         note = ("[cross-ai] 从 Codex 转来的对话（2026-12-05，原会话 abc，「t」）。下面是原来的记录：工具调用只留了一行摘要，"

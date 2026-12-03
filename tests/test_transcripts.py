@@ -331,6 +331,34 @@ class TranscriptsTest(unittest.TestCase):
         self.assertEqual(xt.patch_paths("*** Begin Patch\n*** Update File: a.py\n*** Move to: b.py\n*** Delete File: c.py\n*** End Patch"),
                          ["a.py", "b.py", "c.py"])
 
+    def test_desktop_plan_increments(self):
+        # Claude 桌面版的 update_plan 只在第一次发整份清单，之后发 advance / done+start，收尾的 wrap_up 全部打勾
+        def ct(name, inp):
+            return xt._claude_tool({"type": "tool_use", "name": name, "input": inp})
+        full = ct("mcp__ccd_turn__update_plan", {"items": [{"content": "a", "status": "in_progress"},
+                                                          {"content": "b", "status": "pending"}], "scope": "first_task"})
+        self.assertEqual(len(full["todos"]), 2)
+        self.assertNotIn("todo_ops", full)
+        self.assertEqual(ct("mcp__ccd_turn__update_plan", {"advance": True})["todo_ops"], {"advance": True})
+        self.assertEqual(ct("mcp__ccd_turn__update_plan", {"done": [1, 2.0, True, "3"], "start": 4})["todo_ops"],
+                         {"done": [1, 2], "start": 4})
+        self.assertNotIn("todo_ops", ct("mcp__ccd_turn__update_plan", {"start": True}))  # 认不出就当没更新
+        self.assertEqual(ct("mcp__ccd_turn__wrap_up", {"recap": "x"})["todo_ops"], {"finish": True})
+        self.assertIsNone(ct("mcp__ccd_turn__wrap_up", {"recap": "x"})["todos"])
+
+        def plan(*states):
+            return [{"text": str(i + 1), "status": s} for i, s in enumerate(states)]
+        P, I, C = "pending", "in_progress", "completed"
+        self.assertEqual(xt.apply_todo_ops(plan(I, P, P), {"advance": True}), plan(C, I, P))
+        self.assertEqual(xt.apply_todo_ops(plan(C, C, I), {"advance": True}), plan(C, C, C))  # 最后一步做完
+        self.assertEqual(xt.apply_todo_ops(plan(P, C, P), {"advance": True}), plan(I, C, P))  # 没有进行中：从第一个没开始的开始
+        self.assertEqual(xt.apply_todo_ops(plan(C, I, P, P), {"done": [2, 9], "start": 4}), plan(C, C, P, I))  # 越界的步骤号不管
+        self.assertEqual(xt.apply_todo_ops(plan(I, P), {"finish": True}), plan(C, C))
+        before = plan(I, P)
+        xt.apply_todo_ops(before, {"advance": True})
+        self.assertEqual(before, plan(I, P))  # 不改原来的清单
+        self.assertIsNone(xt.apply_todo_ops(None, {"advance": True}))  # 没有清单可套
+
 
 if __name__ == "__main__":
     unittest.main()
