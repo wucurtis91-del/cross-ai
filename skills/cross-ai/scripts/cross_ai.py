@@ -3,10 +3,14 @@
 
     cross_ai.py ask      --to codex[,agy] [选项] "问题"   问题写 - 表示从标准输入读
     cross_ai.py review   --to codex[,agy] [--base REF | --commit SHA] [--focus 文字]
-    cross_ai.py transfer --to codex|claude|agy [--from …]  把一段对话整段转到另一家接着聊（xai_transfer.py）
     cross_ai.py jobs | status ID | result ID | cancel ID  后台任务（ask / review 加 --background）
-    cross_ai.py quota [--claude]                          看剩余额度
     cross_ai.py check                                     看三家命令行装了没、登录了没
+  扩展模块（同目录的 xai_*.py，各自 register(sub) 加子命令）：
+    cross_ai.py transfer --to codex|claude|agy [--from …]  把一段对话整段转到另一家接着聊（xai_transfer.py）
+    cross_ai.py quota [--json] [--refresh] [--claude]     看三家剩余额度（xai_quota.py）
+    cross_ai.py statusline [install|uninstall]            Claude Code 状态栏，顺手记下 Claude 额度（xai_quota.py）
+    cross_ai.py rules status|apply|init|remove            一份规则同步进三家的全局说明（xai_rules.py）
+    cross_ai.py mcp status|sync                           三家的 MCP 服务器对照、补齐（xai_mcp.py）
 
 只调用各家官方命令行（codex exec / app-server、claude -p、agy --print），用它们自己的登录；
 不读取、不转发任何登录令牌。只用 Python 标准库（3.9+）。
@@ -34,7 +38,7 @@ import xai_common as xc  # noqa: E402
 from xai_common import (DEPTH_ENV, INSTALL_HINTS, MARK, child_env, detect_host, die, find_bin,  # noqa: E402,F401
                         need, note, now_iso, run, scrub, tail)
 
-VERSION = "0.1.0"
+VERSION = xc.VERSION
 HOME = xc.HOME
 DATA = xc.DATA
 LOG = DATA / "calls.jsonl"
@@ -755,9 +759,13 @@ def cmd_check(args):
                 login = f"已登录（{d.get('authMethod')}）" if d.get("loggedIn") else "未登录 → claude auth login"
             except (json.JSONDecodeError, TypeError, AttributeError):
                 login = tail(p.stdout or p.stderr, 200) if p else "?"
-        else:
-            p = run([exe, "usage"], "", env, str(HOME), 60)
-            login = "已登录" if p and p.returncode == 0 and "\t" in p.stdout else "未登录 → 运行一次 agy 按提示登录"
+        else:  # 读得出额度就是登录了。读法在 xai_quota（agy usage，不花额度），读到的顺手进额度缓存
+            try:
+                import xai_quota
+                info = xai_quota.refresh(["agy"], force=True).get("agy") or {}
+                login = "已登录" if info.get("windows") and not info.get("error") else "未登录 → 运行一次 agy 按提示登录"
+            except ImportError:
+                login = "?"
         print(f"{NAMES[name]:<12} {ver:<28} {login}")
     print(f"{'git':<12} {'有' if find_bin('git') else '没有（review 要用）'}")
     try:

@@ -19,6 +19,15 @@ import xai_common as xc
 import xai_transcripts as xt
 
 CARD_LIMIT = 1500
+# cross-ai transfer 合成会话时，最后一条助手消息里交接卡前面的那句说明；之后给这段会话生成卡片时，从这句起的内容不算「进展」
+CARD_NOTE = ("（交接摘要：cross-ai 按 {kind} 的原记录自动整理，不是原话。）",
+             "(Handoff summary, compiled by cross-ai from the {kind} transcript; not a verbatim message.)")
+CARD_NOTE_RE = re.compile(r"\s*(?:（交接摘要：cross-ai |\(Handoff summary, compiled by cross-ai )[\s\S]*$")
+# transfer 把工具调用压成的一行摘要（「[工具] …」），以及它的转交说明最后一句的结尾（xai_transfer.transfer_note）
+TOOL_LABEL = ("[工具]", "[tool]")
+TOOL_LINE_RE = re.compile(r"^\[(?:工具|tool)\] .*(?:\n|$)", re.M)
+CODEX_IMPORT_MARKER = "<EXTERNAL SESSION IMPORTED>"  # Codex 导入别家对话后写的一条助手消息
+NOTE_END_RE = re.compile(r"(?:用户会接着往下聊。|段对话。|continue from here\.|were left out\.)$")
 GOAL_MAX, ASK_MAX, STATUS_MAX, TITLE_MAX = 200, 300, 600, 80
 FILES_MAX, COMMANDS_MAX, COMMAND_LEN, TODOS_MAX, TODO_LEN, PATH_SHOW = 15, 5, 200, 10, 120, 90
 # 第一句是这些（寒暄、催促）时，目标往后找
@@ -77,14 +86,32 @@ def _short_path(p, n=PATH_SHOW):
 
 
 def strip_transfer_note(text):
-    """去掉 cross-ai transfer 加在第一句前面的「[cross-ai] 从 X 转来的对话（…）」说明。"""
+    """去掉 cross-ai transfer 加在第一句前面的「[cross-ai] 从 X 转来的对话（…）」说明。
+    transfer 写的说明自成一段（后面空一行，或者整条消息就是它）：整段去掉；别的写法只去掉括号以前的部分。"""
     text = (text or "").strip()
     if not xt.TRANSFER_NOTE_RE.match(text):
         return text
     first, _, rest = text.partition("\n")
+    if rest.startswith("\n") or (not rest and NOTE_END_RE.search(first)):
+        return rest.strip()
     ends = [i for i in (first.find("）"), first.find(")")) if i >= 0]
     after = first[min(ends) + 1:] if ends else ""
     return (after + "\n" + rest).strip()
+
+
+def card_note(kind):
+    return xc.T(*CARD_NOTE).format(kind=kind)
+
+
+def strip_card_note(text):
+    """去掉 transfer 附在最后一条助手消息里的交接卡（从那句说明起）。"""
+    return CARD_NOTE_RE.sub("", text or "").strip()
+
+
+def reply_text(text):
+    """助手说的话本身：去掉 transfer 合成的工具摘要行和附上的交接卡；Codex 导入对话时自己加的占位回复不算。"""
+    text = strip_card_note(TOOL_LINE_RE.sub("", text or ""))
+    return "" if text == CODEX_IMPORT_MARKER else text
 
 
 def _user_texts(turns):
@@ -134,7 +161,8 @@ def build_card(session, transcript=None):
     cwd = session.get("cwd") or ""
     users = _user_texts(turns)
     gi = next((i for i, u in enumerate(users) if not _is_trivial(u)), 0)
-    status = next((t["text"] for t in reversed(turns) if t.get("role") == "assistant" and (t.get("text") or "").strip()), "")
+    status = next((x for t in reversed(turns) if t.get("role") == "assistant"
+                   for x in [reply_text(t.get("text"))] if x), "")
     files, commands, todos = {}, [], None
     for t in turns:
         for tool in t.get("tools") or []:
@@ -152,7 +180,7 @@ def build_card(session, transcript=None):
                   for x in todos or [] if x.get("status") != "completed"]
     return {
         "kind": session.get("kind") or "", "id": session.get("id") or "",
-        "title": _cut(session.get("title"), TITLE_MAX), "cwd": cwd, "branch": session.get("branch") or "",
+        "title": _cut(session.get("title"), TITLE_MAX), "cwd": cwd, "branch": "" if session.get("branch") == "HEAD" else session.get("branch") or "",
         "updated": _updated(session), "goal": _cut(users[gi], GOAL_MAX) if users else "",
         "latest_ask": _cut(users[-1], ASK_MAX) if len(users) - 1 > gi else "",
         "status": _cut(status, STATUS_MAX), "files": files[-FILES_MAX:], "files_more": max(0, len(files) - FILES_MAX),

@@ -11,8 +11,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-import types
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -20,6 +20,7 @@ SCRIPTS = ROOT / "skills" / "cross-ai" / "scripts"
 SCRIPT = SCRIPTS / "cross_ai.py"
 FAKE_BIN = ROOT / "tests" / "fake_bin"
 sys.path.insert(0, str(SCRIPTS))
+import xai_cards as xcards  # noqa: E402
 import xai_transcripts as xt  # noqa: E402
 import xai_transfer as tr  # noqa: E402
 
@@ -75,7 +76,7 @@ class Fixtures:
                     ("conv-tr", "README 翻译", json.dumps([self.agyproj.as_uri()])))
         con.commit()
         con.close()
-        jl(h / ".claude/projects" / tr.claude_dirname(os.path.realpath(self.cproj)) / "c-tr.jsonl", [
+        jl(h / ".claude/projects" / xt.claude_project_dirname(os.path.realpath(self.cproj)) / "c-tr.jsonl", [
             {"type": "user", "timestamp": "2026-12-05T11:00:00Z", "cwd": os.path.realpath(self.cproj), "message": {"content": "解释一下这个电路"}},
             {"type": "assistant", "timestamp": "2026-12-05T11:00:05Z", "message": {"content": [
                 {"type": "text", "text": "先看节点电压。"}, {"type": "tool_use", "name": "Bash", "input": {"command": "ls", "description": "List"}}]}},
@@ -147,7 +148,7 @@ class TransferCliTest(Fixtures, unittest.TestCase):
         p = self.run_xai("--to", "claude", "--from", "codex", "--session", "11111111-cccc", check=0)
         sid = re.search(r"claude --resume ([0-9a-f-]{36})", p.stdout).group(1)
         self.assertIn(f"cd {self.proj} && claude --resume {sid}", p.stdout)
-        path = self.home / ".claude/projects" / tr.claude_dirname(os.path.realpath(self.proj)) / f"{sid}.jsonl"
+        path = self.home / ".claude/projects" / xt.claude_project_dirname(os.path.realpath(self.proj)) / f"{sid}.jsonl"
         text = path.read_text(encoding="utf-8")
         msgs = self.check_claude_jsonl(text, sid, self.proj)
         self.assertEqual({m["version"] for m in msgs}, {"9.9.9"})  # 用的是装着的 claude 的版本号
@@ -194,7 +195,7 @@ class TransferCliTest(Fixtures, unittest.TestCase):
         p = self.run_xai("--to", "claude", "--from", "agy", check=0)
         sid = re.search(r"claude --resume ([0-9a-f-]{36})", p.stdout).group(1)
         self.assertIn(f"cd '{self.agyproj}' && claude --resume", p.stdout)  # 带空格的目录要加引号
-        path = self.home / ".claude/projects" / tr.claude_dirname(os.path.realpath(self.agyproj)) / f"{sid}.jsonl"
+        path = self.home / ".claude/projects" / xt.claude_project_dirname(os.path.realpath(self.agyproj)) / f"{sid}.jsonl"
         msgs = self.check_claude_jsonl(path.read_text(encoding="utf-8"), sid, self.agyproj)
         self.assertEqual(len(msgs), 2)
         self.assertTrue(msgs[0]["message"]["content"].startswith("[cross-ai] 从 Antigravity 转来的对话（2026-12-05，原会话 conv-tr，「README 翻译」）"))
@@ -213,7 +214,7 @@ class TransferCliTest(Fixtures, unittest.TestCase):
         self.assertEqual(os.path.realpath(imp[0]["cwd"]), os.path.realpath(self.agyproj))
         src = Path(imp[0]["path"])  # Codex 只认 ~/.claude/projects 里的会话：临时放进去，导入完连同新建的文件夹一起删掉
         self.assertEqual(os.path.realpath(src.parent),
-                         os.path.realpath(self.home / ".claude/projects" / tr.claude_dirname(os.path.realpath(self.agyproj))))
+                         os.path.realpath(self.home / ".claude/projects" / xt.claude_project_dirname(os.path.realpath(self.agyproj))))
         self.assertFalse(src.exists())
         self.assertFalse(src.parent.exists())
         sid = src.stem
@@ -290,7 +291,7 @@ class TransferCliTest(Fixtures, unittest.TestCase):
             p = self.run_xai(*args, "--dry-run", check=0)
             self.assertIn("试运行", p.stdout)
         self.assertEqual(self.calls(), [])
-        self.assertEqual([p.name for p in (self.home / ".claude/projects").iterdir()], [tr.claude_dirname(os.path.realpath(self.cproj))])
+        self.assertEqual([p.name for p in (self.home / ".claude/projects").iterdir()], [xt.claude_project_dirname(os.path.realpath(self.cproj))])
         self.assertFalse((self.home / ".cross-ai").exists())
 
     def test_refusals(self):
@@ -314,10 +315,8 @@ class TransferUnitTest(unittest.TestCase):
         for k in ENV_KEYS:
             os.environ.pop(k, None)
         os.environ.update(HOME=str(self.home), CROSS_AI_HOME=str(self.home / ".cross-ai"), CODEX_HOME=str(self.home / ".codex"))
-        sys.modules.pop("xai_cards", None)
 
     def tearDown(self):
-        sys.modules.pop("xai_cards", None)
         for k, v in self.saved.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -327,18 +326,18 @@ class TransferUnitTest(unittest.TestCase):
 
     def test_claude_dirname_matches_claude_code(self):
         # 期望值是用 Claude Code 2.1 的原函数（JavaScript）对同样的输入算出来的
-        self.assertEqual(tr.claude_dirname("/tmp/a b.c/😀/中文_x"), "-tmp-a-b-c-------x")  # emoji 占两个 UTF-16 码元
-        self.assertEqual(tr.claude_dirname("/home/dev/" + "a" * 195), "-home-dev-" + "a" * 190 + "-vewzzu")
+        self.assertEqual(xt.claude_project_dirname("/tmp/a b.c/😀/中文_x"), "-tmp-a-b-c-------x")  # emoji 占两个 UTF-16 码元
+        self.assertEqual(xt.claude_project_dirname("/home/dev/" + "a" * 195), "-home-dev-" + "a" * 190 + "-vewzzu")
         long = "/work/" + "very-long-folder-name/" * 10 + "项目 😀/end"
-        self.assertEqual(tr.claude_dirname(long), ("-work-" + "very-long-folder-name-" * 10)[:200] + "-1gbes5")
-        self.assertEqual(tr.claude_dirname("/Users/x/My Project"), "-Users-x-My-Project")
+        self.assertEqual(xt.claude_project_dirname(long), ("-work-" + "very-long-folder-name-" * 10)[:200] + "-1gbes5")
+        self.assertEqual(xt.claude_project_dirname("/Users/x/My Project"), "-Users-x-My-Project")
 
     def test_project_dir_prefers_existing_folder(self):
         target = self.home / "w"
         target.mkdir()
         root = self.home / ".claude/projects"
-        self.assertEqual(tr.claude_project_dir(str(target)), root / tr.claude_dirname(os.path.realpath(target)))
-        existing = root / tr.claude_dirname(str(target))  # 按原样路径（不是真实路径）建的老文件夹
+        self.assertEqual(tr.claude_project_dir(str(target)), root / xt.claude_project_dirname(os.path.realpath(target)))
+        existing = root / xt.claude_project_dirname(str(target))  # 按原样路径（不是真实路径）建的老文件夹
         existing.mkdir(parents=True)
         if str(target) != os.path.realpath(target):
             self.assertEqual(tr.claude_project_dir(str(target)), existing)
@@ -400,22 +399,22 @@ class TransferUnitTest(unittest.TestCase):
         line = tr._timeline([{"ts": ""}, {"ts": "2026-12-05T10:00:05Z"}, {"ts": "2026-12-05T10:00:01Z"}, {"ts": "bad"}])
         self.assertEqual([tr._fmt_ts(d)[11:19] for d in line], ["10:00:05"] * 4)
 
-    def test_uses_xai_cards_when_present(self):
-        fake = types.ModuleType("xai_cards")
-        fake.build_card = lambda s: {"goal": s["id"]}
-        fake.render_card = lambda card, lang: f"CARD {card['goal']} {lang}"
-        sys.modules["xai_cards"] = fake
-        _, text, _ = tr.synthesize(self.session([self.turn("user", "q")]), str(self.home))
-        self.assertIn("CARD s-1 zh", json.loads(text.splitlines()[-2])["message"]["content"][-1]["text"])
+    def test_card_is_xai_cards_card(self):
+        s = self.session([self.turn("user", "把 parser 改成流式"), self.turn("assistant", "改好了")])
+        _, text, _ = tr.synthesize(s, str(self.home))
+        last = json.loads(text.splitlines()[-2])["message"]["content"][-1]["text"]
+        self.assertEqual(last, tr.card_message(s, xcards.render_card(xcards.build_card(s))))
+        self.assertTrue(last.startswith("（交接摘要：cross-ai 按 Codex 的原记录自动整理"))
+        self.assertIn("## 交接卡 · Codex · t", last)
+        self.assertIn("- 目标：把 parser 改成流式", last)
+        # 之后给这段合成会话生成交接卡时，交接卡那段不算「进展」
+        self.assertEqual(xcards.strip_card_note("改好了\n\n" + last), "改好了")
 
-        def broken(_):
-            raise ValueError("boom")
-        fake.build_card = broken
         err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            self.assertIn("## 交接摘要", tr.handoff_card(self.session([self.turn("user", "q")])))
-        self.assertIn("改用简版", err.getvalue())
-
+        with mock.patch.object(tr.xcards, "build_card", side_effect=ValueError("boom")), contextlib.redirect_stderr(err):
+            card = tr.handoff_card(s)
+        self.assertEqual(card, "## 交接卡 · Codex\n- 完整记录：/x/s-1.jsonl")
+        self.assertIn("交接卡生成出错", err.getvalue())
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SYNC = ROOT / "sync" / "ai_sync.py"
-UUID = "01a23a57-aaaa-7532-bf8f-df1865156eaf"
+UUID = "33333333-aaaa-7000-8000-00000000c0de"
 
 
 def jl(path: Path, rows):
@@ -66,7 +66,7 @@ class SyncTest(unittest.TestCase):
         claude = next((self.chats / "claude").glob("*_c1.md")).read_text()
         self.assertIn("[已隐去]", claude)
         self.assertNotIn("sk-ant-", claude)
-        codex = next((self.chats / "codex").glob("*_65156eaf.md")).read_text()
+        codex = next((self.chats / "codex").glob("*_0000c0de.md")).read_text()
         self.assertIn("写个排序函数", codex)
         self.assertNotIn("environment_context", codex)
         self.assertIn("> 工具 shell：ls", codex)
@@ -179,7 +179,7 @@ class SyncTest(unittest.TestCase):
         self.assertIn("- 进展：先看节点电压", card)
         self.assertIn("- 接着聊：`claude --resume c1`", card)
         self.assertNotIn("sk-ant-", card)
-        codex = next((self.chats / "cards" / "codex").glob("*_65156eaf.md")).read_text()
+        codex = next((self.chats / "cards" / "codex").glob("*_0000c0de.md")).read_text()
         self.assertIn("- 最近跑的命令：`ls`", codex)
         self.assertIn("- 完整记录：~/.cross-ai/chats/codex/", codex)
         handoff = (self.chats / "HANDOFF.md").read_text()

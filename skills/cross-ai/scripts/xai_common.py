@@ -23,6 +23,9 @@ except ImportError:  # Windows 等没有 fcntl 的系统：退回到「锁文件
     fcntl = None
 
 
+VERSION = "0.2.0"
+
+
 # ---------------------------------------------------------------- 路径
 
 def home() -> Path:

@@ -235,20 +235,41 @@ def claude_desktop_sessions():
     return xc.home() / "Library" / "Application Support" / "Claude" / "claude-code-sessions"
 
 
+def _js_string_hash(s):
+    """Claude Code 的 h = (h << 5) - h + charCodeAt(i) | 0，按 UTF-16 码元算，结果是 32 位有符号整数。"""
+    b, h = s.encode("utf-16-le", "surrogatepass"), 0
+    for i in range(0, len(b), 2):
+        h = (h * 31 + (b[i] | b[i + 1] << 8)) & 0xFFFFFFFF
+    return h - (1 << 32) if h >= 1 << 31 else h
+
+
+def _base36(n):
+    digits, out = "0123456789abcdefghijklmnopqrstuvwxyz", ""
+    while True:
+        n, r = divmod(n, 36)
+        out = digits[r] + out
+        if not n:
+            return out
+
+
 def claude_project_dirname(cwd):
-    """Claude Code 给工作目录起的项目文件夹名：非字母数字都换成 '-'；超过 200 个字符时
-    Claude 截到 200 再加 '-<哈希>'（哈希算不出来，用 claude_project_dirs 按前缀找）。"""
-    return re.sub(r"[^A-Za-z0-9]", "-", str(cwd))
+    """工作目录 -> Claude Code 的项目文件夹名，和 Claude Code 2.1 一致：每个不是 [A-Za-z0-9] 的 UTF-16 码元换成 '-'
+    （所以 emoji 这类字符变两个 '-'）；超过 200 个字符时截到 200，再接 '-' 和 |hash(cwd)| 的 36 进制。"""
+    cwd = str(cwd)
+    name = "".join(c if c.isascii() and c.isalnum() else ("--" if ord(c) > 0xFFFF else "-") for c in cwd)
+    if len(name) <= 200:
+        return name
+    return f"{name[:200]}-{_base36(abs(_js_string_hash(cwd)))}"
 
 
 def claude_project_dirs(cwd):
-    """cwd 对应的已有项目文件夹（可能没有）。"""
+    """cwd 对应的已有项目文件夹（可能没有），真实路径算出来的在前。超过 200 个字符的名字，
+    算出来的那个不在时再按前 200 个字符找（别的版本的 Claude Code 哈希可能不同）。"""
     root, out = claude_projects(), []
-    for c in dict.fromkeys([str(cwd), os.path.realpath(str(cwd))]):
+    for c in dict.fromkeys([os.path.realpath(str(cwd)), str(cwd)]):
         name = claude_project_dirname(c)
-        if len(name) <= 200:
-            cand = [root / name]
-        else:
+        cand = [root / name]
+        if len(name) > 200 and not cand[0].is_dir():
             cand = sorted(root.glob(glob_escape(name[:200]) + "-*")) if root.is_dir() else []
         out += [d for d in cand if d.is_dir() and d not in out]
     return out

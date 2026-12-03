@@ -29,11 +29,12 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+import xai_cards as xcards
 import xai_common as xc
 import xai_transcripts as xt
 from xai_common import MARK, T, die, note
 
-VERSION = "0.2.0"
+VERSION = xc.VERSION
 VENDORS = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity"}  # 命令行里的名字 -> xai_transcripts 的 kind
 ALIASES = {"claude": "claude", "codex": "codex", "agy": "agy", "antigravity": "agy", "gemini": "agy"}
 APPS = {"claude": "Claude Code", "codex": "Codex", "agy": "Antigravity"}
@@ -49,41 +50,11 @@ KEEP_SEEDS = 20  # DATA/transfers 里最多留几份给 Antigravity 读的记录
 
 # ---------------------------------------------------------------- Claude Code 的项目文件夹名
 
-def _js_string_hash(s):
-    """Claude Code 的 h = (h << 5) - h + charCodeAt(i) | 0，按 UTF-16 码元算，结果是 32 位有符号整数。"""
-    b, h = s.encode("utf-16-le", "surrogatepass"), 0
-    for i in range(0, len(b), 2):
-        h = (h * 31 + (b[i] | b[i + 1] << 8)) & 0xFFFFFFFF
-    return h - (1 << 32) if h >= 1 << 31 else h
-
-
-def _base36(n):
-    digits, out = "0123456789abcdefghijklmnopqrstuvwxyz", ""
-    while True:
-        n, r = divmod(n, 36)
-        out = digits[r] + out
-        if not n:
-            return out
-
-
-def claude_dirname(cwd):
-    """工作目录 -> Claude Code 的项目文件夹名，和 Claude Code 2.1 一致：每个不是 [A-Za-z0-9] 的 UTF-16 码元换成 '-'
-    （所以 emoji 这类字符变两个 '-'）；超过 200 个字符时截到 200，再接 '-' 和 |hash(cwd)| 的 36 进制。"""
-    cwd = str(cwd)
-    name = "".join(c if c.isascii() and c.isalnum() else ("--" if ord(c) > 0xFFFF else "-") for c in cwd)
-    if len(name) <= 200:
-        return name
-    return f"{name[:200]}-{_base36(abs(_js_string_hash(cwd)))}"
-
-
 def claude_project_dir(cwd):
-    """cwd 对应的项目文件夹：已有的优先（按原样和真实路径各算一次），都没有就用真实路径算出的新文件夹。"""
-    root = xc.home() / ".claude" / "projects"
-    real = os.path.realpath(str(cwd))
-    for c in dict.fromkeys([real, str(cwd)]):
-        if (root / claude_dirname(c)).is_dir():
-            return root / claude_dirname(c)
-    return root / claude_dirname(real)
+    """cwd 对应的项目文件夹：已有的优先（真实路径和原样路径各算一次），都没有就用真实路径算出的新文件夹。
+    文件夹名的算法在 xai_transcripts.claude_project_dirname。"""
+    existing = xt.claude_project_dirs(cwd)
+    return existing[0] if existing else xt.claude_projects() / xt.claude_project_dirname(os.path.realpath(str(cwd)))
 
 
 # ---------------------------------------------------------------- 找来源会话
@@ -212,7 +183,7 @@ def _size(item):
 
 def items_of(session):
     """session 的回合 -> [{role, ts, text, tools: [一行摘要]}]，去掉系统以用户身份塞进来的和没内容的。"""
-    label = T("[工具]", "[tool]")
+    label = T(*xcards.TOOL_LABEL)
     out = []
     for t in session["turns"]:
         text = (t.get("text") or "").strip()
@@ -289,70 +260,21 @@ def transfer_note(session, tools_dropped=0, turns_dropped=0):
 # ---------------------------------------------------------------- 交接摘要
 
 def handoff_card(session):
-    """优先用 xai_cards（在的话）；没有或出错就用这里的简版。"""
+    """交接卡：和 sync 写进 chats/cards/、钩子附上的是同一份（xai_cards）。
+    万一出错不挡住转交，只留一行出处。"""
     try:
-        import xai_cards
-    except ImportError:
-        xai_cards = None
-    if xai_cards is not None:
-        try:
-            card = xai_cards.build_card(session)
-            try:
-                text = xai_cards.render_card(card, xc.lang())
-            except TypeError:
-                text = xai_cards.render_card(card)
-            if text and text.strip():
-                return text.strip()
-        except Exception as e:  # 摘要坏了不该挡住转交
-            note(T(f"交接摘要模块出错，改用简版：{e!r}", f"Handoff card module failed, using the simple one: {e!r}"))
-    return fallback_card(session)
-
-
-def _rel(path, cwd):
-    p = str(path)
-    if cwd and os.path.isabs(p):
-        with contextlib.suppress(ValueError):
-            r = os.path.relpath(p, cwd)
-            if not r.startswith(".."):
-                return r
-    return p
-
-
-def fallback_card(session):
-    turns = session["turns"]
-    users = [t["text"] for t in turns if t["role"] == "user" and t["text"].strip() and xt.is_real_user(t["text"])]
-    replies = [t["text"] for t in turns if t["role"] == "assistant" and t["text"].strip()]
-    tools = [tl for t in turns for tl in t.get("tools") or []]
-    files = list(dict.fromkeys(_rel(p, session.get("cwd")) for tl in tools for p in tl.get("paths") or []))
-    commands = [tl["command"] for tl in tools if tl.get("command")][-5:]
-    todos = next((tl["todos"] for tl in reversed(tools) if tl.get("todos") is not None), None) or []
-    open_todos = [td["text"] for td in todos if td["status"] != "completed"]
-    en = xc.lang() == "en"
-    rows = [("## Handoff summary" if en else "## 交接摘要")]
-
-    def add(zh, en_label, value):
-        if value:
-            rows.append(f"- {en_label}: {value}" if en else f"- {zh}：{value}")
-    add("目标", "Goal", _cut(users[0], 200) if users else "")
-    if len(users) > 1:
-        add("最近的要求", "Latest ask", _cut(users[-1], 200))
-    add("进展", "Where it stands", _cut(replies[-1], 600) if replies else "")
-    add("改过的文件", "Files touched", ("、" if not en else ", ").join(files[:15]) + (" …" if len(files) > 15 else ""))
-    add("最近的命令", "Recent commands", " ; ".join(_cut(c, 120) for c in commands))
-    add("没做完的待办", "Open todos", ("；" if not en else "; ").join(open_todos))
-    where = session.get("cwd") or ""
-    if session.get("branch"):
-        where += f" ({session['branch']})" if en else f"（分支 {session['branch']}）"
-    add("工作目录", "Working directory", where)
-    add("最后更新", "Last updated", session.get("end") or "")
-    add("完整记录", "Full transcript", session.get("path") or "")
-    return "\n".join(rows)
+        text = xcards.render_card(xcards.build_card(session)).strip()
+        if text:
+            return text
+    except Exception as e:
+        note(T(f"交接卡生成出错，只附出处：{e!r}", f"Handoff card failed; adding only the source: {e!r}"))
+    return T(f"## 交接卡 · {session['kind']}\n- 完整记录：{session.get('path') or session['id']}",
+             f"## Handoff card · {session['kind']}\n- Full transcript: {session.get('path') or session['id']}")
 
 
 def card_message(session, card):
-    head = T(f"（交接摘要：cross-ai 按 {session['kind']} 的原记录自动整理，不是原话。）",
-             f"(Handoff summary, compiled by cross-ai from the {session['kind']} transcript; not a verbatim message.)")
-    return f"{head}\n\n{card}"
+    """合成会话最后一条助手消息里的交接卡：前面一句说明它不是原话（xai_cards 认得这句，之后生成卡片时去掉）。"""
+    return f"{xcards.card_note(session['kind'])}\n\n{card}"
 
 
 # ---------------------------------------------------------------- 时间

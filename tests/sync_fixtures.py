@@ -13,7 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-UUID = "01a23a57-aaaa-7532-bf8f-df1865156eaf"
+UUID = "33333333-aaaa-7000-8000-00000000c0de"
 HERE = Path(__file__).resolve().parent
 GOLDEN = HERE / "golden"
 SYNC = HERE.parent / "sync" / "ai_sync.py"

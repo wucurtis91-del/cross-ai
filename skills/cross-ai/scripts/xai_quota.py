@@ -39,6 +39,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import xai_common as xc
+import xai_transcripts as xt
 from xai_common import MARK, T
 
 VENDORS = ("claude", "codex", "agy")
@@ -257,11 +258,10 @@ def _codex_windows(rl, t):
 
 def codex_from_rollouts(limit=ROLLOUT_SCAN):
     """最近 limit 个 rollout 里最新一条带 rate_limits 的 token_count 事件；没有返回 None。只读文件。"""
-    root = xc.codex_home() / "sessions"
-    if not root.is_dir():
-        return None
     files = []
-    for p in root.rglob("rollout-*.jsonl"):
+    for p in xt.codex_rollouts():  # 归档的和压缩过的（.zst）旧记录不看
+        if p.suffix != ".jsonl" or "archived_sessions" in p.parts:
+            continue
         try:
             files.append((p.stat().st_mtime, str(p)))
         except OSError:

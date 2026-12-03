@@ -133,6 +133,26 @@ class CardsTest(unittest.TestCase):
         cleared = xcards.build_card(session([turn("assistant", "", [tool(todos=[{"text": "x", "status": "pending"}]), tool(todos=[])])]))
         self.assertEqual(cleared["todos"], [])  # 清单被清空了
 
+    def test_session_written_by_transfer(self):
+        # xai_transfer 合成的会话：说明自成一段（或整条就是说明），工具压成「[工具] …」行，最后附交接卡
+        note = ("[cross-ai] 从 Codex 转来的对话（2026-12-05，原会话 abc，「t」）。下面是原来的记录：工具调用只留了一行摘要，"
+                "最后一条是交接摘要。用户会接着往下聊。")
+        c = xcards.build_card(session([
+            turn("user", note + "\n\n把 parser 改成流式"),
+            turn("assistant", "[工具] shell：ls\n[工具] apply_patch：src/a.py\n改好了。\n\n" + xcards.card_note("Codex")
+                 + "\n\n## 交接卡 · Codex · t\n- 进展：旧的"),
+        ]))
+        self.assertEqual((c["goal"], c["status"]), ("把 parser 改成流式", "改好了。"))
+        only_note = xcards.build_card(session([turn("user", note), turn("assistant", "hi"), turn("user", "接着做")]))
+        self.assertEqual(only_note["goal"], "接着做")
+        en = "[cross-ai] Transferred from Codex (2026-12-05, original session abc). The original transcript follows: … The user will continue from here."
+        self.assertEqual(xcards.strip_transfer_note(en), "")
+        self.assertEqual(xcards.strip_transfer_note(en + "\n\nfix it"), "fix it")
+        imported = xcards.build_card(session([turn("user", "q"), turn("assistant", "<EXTERNAL SESSION IMPORTED>")], branch="HEAD"))
+        self.assertEqual((imported["status"], imported["branch"]), ("", ""))  # Codex 导入的占位回复、游离 HEAD 都不算
+        self.assertEqual(xcards.reply_text("[tool] Bash: ls\nDone.\n\n(Handoff summary, compiled by cross-ai from the X transcript; …)\n## c"),
+                         "Done.")
+
     def test_updated_falls_back_to_mtime(self):
         c = xcards.build_card(session([], end="", mtime=1796000000))
         self.assertEqual(c["updated"], "2026-11-30 00:53 UTC")
