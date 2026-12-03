@@ -10,10 +10,28 @@ if a[:2] == ["auth", "status"]:
     print(json.dumps({"loggedIn": True, "authMethod": "claude.ai"})); sys.exit(0)
 if "-p" in a:
     prompt = sys.stdin.read()
+    # 和真的一样：--allowedTools 是可变长选项，一直收到下一个以 - 开头的参数；可以重复写
+    allowed, i = [], 0
+    while i < len(a):
+        if a[i] in ("--allowedTools", "--allowed-tools"):
+            i += 1
+            while i < len(a) and not a[i].startswith("-"):
+                allowed.append(a[i]); i += 1
+        else:
+            i += 1
+    tools = a[a.index("--tools") + 1] if "--tools" in a else "all"
+    if "--permission-mode" in a and a[a.index("--permission-mode") + 1] not in (
+            "acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"):
+        print("error: invalid --permission-mode", file=sys.stderr); sys.exit(2)
+    if any(x.startswith("Bash(") for x in allowed) and tools != "all" and "Bash" not in tools.split(","):
+        print("error: Bash is allowed but not among --tools", file=sys.stderr); sys.exit(2)
+    if os.environ.get("FAKE_SLEEP"):
+        import time; time.sleep(float(os.environ["FAKE_SLEEP"]))
     if "<output_contract>" in prompt:
         res = "Here you go:\n```json\n" + json.dumps(REVIEW) + "\n```"
     else:
-        res = f"FAKE-CLAUDE tools={a[a.index('--tools') + 1] if '--tools' in a else 'all'} :: {prompt.splitlines()[-1][:60]}"
+        res = (f"FAKE-CLAUDE tools={tools}" + (f" allowed={'|'.join(allowed)}" if allowed else "")
+               + f" :: {prompt.splitlines()[-1][:60]}")
     print(json.dumps({"result": res, "is_error": False, "session_id": "claude-sess-1",
                       "modelUsage": {"fake-claude": {}}, "usage": {"input_tokens": 5, "output_tokens": 7}}))
     sys.exit(0)

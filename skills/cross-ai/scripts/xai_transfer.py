@@ -20,7 +20,6 @@ import math
 import os
 import queue
 import re
-import shlex
 import shutil
 import subprocess
 import threading
@@ -43,7 +42,7 @@ CAP_BYTES = 400_000  # 合成的记录最多这么大（先丢最早的工具摘
 LINE_OVERHEAD = 500  # 估算：一行 Claude 记录除正文以外的 JSON 字节数（user 约 350、assistant 约 550，另加 cwd 长度）
 SYNTHETIC_MODEL = "<synthetic>"  # Claude Code 自己写「不是模型生成的助手消息」时用的 model 名
 FALLBACK_CLAUDE_VERSION = "2.1.0"
-AGY_BASE_TOKENS = 30_000  # Antigravity 每次启动光系统提示就约 3 万 token
+AGY_BASE_TOKENS = xc.COST_BASE["agy"]  # Antigravity 每次启动光系统提示就约 3 万 token
 AGY_TIMEOUT = 600
 KEEP_SEEDS = 20  # DATA/transfers 里最多留几份给 Antigravity 读的记录
 
@@ -158,8 +157,8 @@ def target_cwd(value, session):
             die(T(f"工作目录不存在：{cwd}", f"Directory does not exist: {cwd}"))
         return cwd
     c = session.get("cwd") or ""
-    if c and Path(c).is_dir():
-        return str(Path(c).absolute())
+    if c and Path(c).expanduser().is_dir():
+        return str(Path(c).expanduser().absolute())
     if c:
         note(T(f"原会话的工作目录 {c} 在这台电脑上不存在，改用当前目录。",
                f"The original working directory {c} does not exist here; using the current directory."))
@@ -588,7 +587,7 @@ def to_codex(src, listing, session, cwd, args):
     xc.log_event({"ts": xc.now_iso(), "kind": "transfer", "from": src, "to": "codex", "source": source, "thread": tid})
     print(T(f"已导入 Codex，对话 ID：{tid}", f"Imported into Codex, thread ID: {tid}"))
     print(T("- Codex 桌面版：对话列表里会出现这段对话，点开接着聊。", "- Codex app: the conversation shows up in the list; open it to continue."))
-    print(T(f"- 命令行：cd {shlex.quote(cwd)} && codex resume {tid}", f"- Terminal: cd {shlex.quote(cwd)} && codex resume {tid}"))
+    print(T(f"- 命令行：cd {xc.shell_path(cwd)} && codex resume {tid}", f"- Terminal: cd {xc.shell_path(cwd)} && codex resume {tid}"))
     print(_after_note(src))
 
 
@@ -597,16 +596,16 @@ def to_claude(src, listing, session, cwd, args):
     if args.dry_run:
         _, text, stats = synthesize(session, cwd)
         print(T(f"（试运行）会把 {_summary_line(session)} 写成新的 Claude Code 会话：\n  {proj}/<新 ID>.jsonl"
-                f"（{stats['turns']} 段，约 {len(text.encode()) // 1024} KB）\n之后：cd {shlex.quote(cwd)} && claude --resume <新 ID>",
+                f"（{stats['turns']} 段，约 {len(text.encode()) // 1024} KB）\n之后：cd {xc.shell_path(cwd)} && claude --resume <新 ID>",
                 f"(dry run) Would write {_summary_line(session)} as a new Claude Code session:\n  {proj}/<new ID>.jsonl"
-                f" ({stats['turns']} turns, ~{len(text.encode()) // 1024} KB)\nThen: cd {shlex.quote(cwd)} && claude --resume <new ID>"))
+                f" ({stats['turns']} turns, ~{len(text.encode()) // 1024} KB)\nThen: cd {xc.shell_path(cwd)} && claude --resume <new ID>"))
         return
     sid, text, stats = synthesize(session, cwd, claude_version())
     path = proj / f"{sid}.jsonl"
     write_atomic(path, text)
     xc.log_event({"ts": xc.now_iso(), "kind": "transfer", "from": src, "to": "claude", "source": session["path"], "session": sid})
     print(T(f"已写成 Claude Code 会话：{sid}", f"Created Claude Code session: {sid}"))
-    print(T(f"- 接着聊：cd {shlex.quote(cwd)} && claude --resume {sid}", f"- Continue: cd {shlex.quote(cwd)} && claude --resume {sid}"))
+    print(T(f"- 接着聊：cd {xc.shell_path(cwd)} && claude --resume {sid}", f"- Continue: cd {xc.shell_path(cwd)} && claude --resume {sid}"))
     print(T(f"- 记录文件：{path}", f"- Transcript: {path}"))
     if stats["tools_dropped"] or stats["turns_dropped"]:
         print(T(f"- 为了控制大小，省略了最早的 {stats['tools_dropped']} 条工具摘要和 {stats['turns_dropped']} 段对话。",
@@ -681,7 +680,7 @@ def to_agy(src, listing, session, cwd, args):
         "run commands. When done, reply only \"OK\"."))
     cmd = [xc.need("agy"), "--output-format", "json", f"--print-timeout={AGY_TIMEOUT}s", "--disable-slash-commands",
            "--add-dir", str(seed)]
-    model = xc.load_config().get("agy_seed_model")
+    model = xc.load_config().get("agy_seed_model") or xc.default_model("agy")  # 没单独配就用 default_models 的
     if model:
         cmd += ["--model", str(model)]
     cmd.append("--print=" + prompt)  # 必须连着写、放最后：单独的 -p 会把下一个参数吞掉
@@ -698,9 +697,10 @@ def to_agy(src, listing, session, cwd, args):
         die(T("Antigravity 没开成对话：", "Antigravity did not open a conversation: ")
             + (xc.tail(p.stderr or p.stdout, 800) or json.dumps(d, ensure_ascii=False)[:800]), 1)
     xc.log_event({"ts": xc.now_iso(), "kind": "transfer", "from": src, "to": "agy", "source": session["path"],
-                  "conversation": cid, "tokens": (d.get("usage") or {}).get("total_tokens")})
+                  "conversation": cid, "est_tokens": tokens + AGY_BASE_TOKENS,
+                  "tokens": xc.as_int((d.get("usage") or {}).get("total_tokens"))})
     print(T(f"已在 Antigravity 里开好对话：{cid}", f"Antigravity conversation ready: {cid}"))
-    print(T(f"- 接着聊：cd {shlex.quote(cwd)} && agy --conversation {cid}", f"- Continue: cd {shlex.quote(cwd)} && agy --conversation {cid}"))
+    print(T(f"- 接着聊：cd {xc.shell_path(cwd)} && agy --conversation {cid}", f"- Continue: cd {xc.shell_path(cwd)} && agy --conversation {cid}"))
     print(T(f"- 原记录和交接摘要存在 {seed}", f"- Transcript and handoff summary saved in {seed}"))
     if (d.get("response") or "").strip().upper().rstrip(".。") != "OK":
         print(T("注意：它的回复不是单纯的 OK，打开对话看一眼它读完没有。", "Note: the reply was not just OK; open the conversation to check it read everything."))

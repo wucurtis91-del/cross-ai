@@ -147,7 +147,7 @@ class TransferCliTest(Fixtures, unittest.TestCase):
     def test_codex_to_claude_writes_resumable_session(self):
         p = self.run_xai("--to", "claude", "--from", "codex", "--session", "11111111-cccc", check=0)
         sid = re.search(r"claude --resume ([0-9a-f-]{36})", p.stdout).group(1)
-        self.assertIn(f"cd {self.proj} && claude --resume {sid}", p.stdout)
+        self.assertIn(f"cd ~/proj && claude --resume {sid}", p.stdout)  # 家目录下、不用转义：写成 ~/…
         path = self.home / ".claude/projects" / xt.claude_project_dirname(os.path.realpath(self.proj)) / f"{sid}.jsonl"
         text = path.read_text(encoding="utf-8")
         msgs = self.check_claude_jsonl(text, sid, self.proj)
@@ -194,7 +194,10 @@ class TransferCliTest(Fixtures, unittest.TestCase):
     def test_agy_to_claude_card_appended_to_last_reply(self):
         p = self.run_xai("--to", "claude", "--from", "agy", check=0)
         sid = re.search(r"claude --resume ([0-9a-f-]{36})", p.stdout).group(1)
-        self.assertIn(f"cd '{self.agyproj}' && claude --resume", p.stdout)  # 带空格的目录要加引号
+        # 带空格的目录要加引号；引号里的 ~ 不会展开，所以写 "$HOME/…"，不写 '~/…'
+        self.assertIn('cd "$HOME/agy proj" && claude --resume', p.stdout)
+        self.assertNotIn("'~", p.stdout)
+        self.assertNotIn('"~', p.stdout)
         path = self.home / ".claude/projects" / xt.claude_project_dirname(os.path.realpath(self.agyproj)) / f"{sid}.jsonl"
         msgs = self.check_claude_jsonl(path.read_text(encoding="utf-8"), sid, self.agyproj)
         self.assertEqual(len(msgs), 2)
@@ -274,6 +277,16 @@ class TransferCliTest(Fixtures, unittest.TestCase):
         self.assertTrue(argv[-1].startswith("--print=[cross-ai] 从 Claude 转来的对话（2026-12-05，原会话 c-tr"))
         self.assertIn(str(seed / "transcript.md"), argv[-1])
         self.assertIn('"conversation": "conv-fake-1"', (self.home / ".cross-ai/calls.jsonl").read_text())
+
+    def test_to_agy_falls_back_to_default_models_and_logs_estimate(self):
+        (self.home / ".cross-ai").mkdir()
+        (self.home / ".cross-ai/config.json").write_text(json.dumps({"default_models": {"agy": "fake-default-model"}}))
+        self.run_xai("--to", "agy", "--from", "claude", "--session", "c-tr", "--confirm-cost", check=0)
+        argv = self.calls("agy")[0]["argv"]
+        self.assertEqual(argv[argv.index("--model") + 1], "fake-default-model")
+        row = json.loads((self.home / ".cross-ai/calls.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(row["tokens"], 42)
+        self.assertGreater(row["est_tokens"], tr.AGY_BASE_TOKENS)
 
     def test_codex_to_agy(self):
         p = self.run_xai("--to", "agy", "--from", "codex", "--confirm-cost", check=0)
