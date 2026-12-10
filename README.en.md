@@ -3,7 +3,9 @@
 Lets **Claude Code, Codex and Antigravity** call each other and hand work over to each other, and know what you just discussed in the other two.
 Only each vendor's **official CLI** and your own logins: no token forwarding, no proxies, no account rotation.
 
-Version 0.2.0 · [Changelog](CHANGELOG.md) · [中文 README](README.md)
+[![test](https://github.com/wucurtis91-del/cross-ai/actions/workflows/test.yml/badge.svg)](https://github.com/wucurtis91-del/cross-ai/actions/workflows/test.yml)
+
+Version 0.2.1 · [Changelog](CHANGELOG.md) · [中文 README](README.md)
 
 ## What it does
 

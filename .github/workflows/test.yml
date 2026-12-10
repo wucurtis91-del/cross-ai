@@ -1,0 +1,41 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} · Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.9 是 README 写的最低版本，也是 macOS 自带的 /usr/bin/python3；3.13 是当前稳定版
+        # （tomllib 那几条测试只在 3.11+ 跑）。ubuntu-latest（26.04）已经没有 3.9 的官方构建，
+        # 所以 Linux 上的 3.9 固定用 24.04。
+        include:
+          - { os: ubuntu-24.04, python: "3.9" }
+          - { os: ubuntu-latest, python: "3.13" }
+          - { os: macos-latest, python: "3.9" }
+          - { os: macos-latest, python: "3.13" }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Byte-compile
+        run: python -m compileall -q skills/cross-ai/scripts sync tests
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v

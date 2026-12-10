@@ -30,7 +30,7 @@ except ImportError:  # Windows 等没有 fcntl 的系统：退回到「锁文件
     fcntl = None
 
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 IS_WINDOWS = os.name == "nt"  # 函数里每次现读这个名字，测试可以改它来走 Windows 的分支
 
 

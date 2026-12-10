@@ -3,7 +3,9 @@
 让 **Claude Code、Codex、Antigravity** 三家互相调用、互相交接，并且知道你刚在另外两家聊了什么。
 只用各家**官方命令行**和你自己的登录：不转发登录令牌，不搭代理，不轮换账号。
 
-版本 0.2.0 · [更新记录](CHANGELOG.md) · [English README](README.en.md)
+[![test](https://github.com/wucurtis91-del/cross-ai/actions/workflows/test.yml/badge.svg)](https://github.com/wucurtis91-del/cross-ai/actions/workflows/test.yml)
+
+版本 0.2.1 · [更新记录](CHANGELOG.md) · [English README](README.en.md)
 
 ## 能做什么
 

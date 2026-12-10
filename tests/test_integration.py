@@ -72,7 +72,8 @@ class IntegrationTest(unittest.TestCase):
             self.assertRegex(p.stdout, rf"\b{cmd}\b")
         self.assertNotIn("加载失败", p.stderr)
         self.assertNotIn("出错", p.stderr)
-        self.assertIn("0.2.0", self.call([SCRIPT, "--version"]).stdout)
+        version = re.search(r'^VERSION = "([^"]+)"', (SCRIPT.parent / "xai_common.py").read_text(encoding="utf-8"), re.M).group(1)
+        self.assertIn(version, self.call([SCRIPT, "--version"]).stdout)
 
     def test_hook_gets_card_and_low_quota_note_from_the_real_quota_cache(self):
         quota = self.data / "quota"
