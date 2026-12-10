@@ -18,11 +18,13 @@
 
 只调用各家官方命令行（codex exec / app-server、claude -p、agy --print），用它们自己的登录；
 不读取、不转发任何登录令牌。只用 Python 标准库（3.9+）。调用前在 stderr 说一句大概花多少 token。
+本机插件（$CROSS_AI_HOME/plugins/*.py，不在仓库里）可以再加 --to 目标，当作没有工具的模型，只能 ask / review。
 Windows：实验性，没有测试过。
 """
 import argparse
 import contextlib
 import importlib
+import importlib.util
 import json
 import os
 import re
@@ -132,8 +134,10 @@ def parse_targets(value, host):
         if not raw:
             continue
         if raw not in TARGETS:
-            die(T(f"不认识 --to {raw}。可选：codex、claude、agy（antigravity）。",
-                  f"Unknown --to {raw}. Choose codex, claude or agy (antigravity)."))
+            extra = _sep().join(PLUGINS)
+            die(T(f"不认识 --to {raw}。可选：codex、claude、agy（antigravity）" + (f"，本机插件：{extra}" if extra else "") + "。",
+                  f"Unknown --to {raw}. Choose codex, claude or agy (antigravity)" + (f"; local plugins: {extra}" if extra else "")
+                  + "."))
         t = TARGETS[raw]
         if t == host:
             die(T(f"不要调用自己（{NAMES[t]}）。换一家。", f"Do not call yourself ({NAMES[t]}); pick another app."))
@@ -496,6 +500,125 @@ def run_agy(prompt, o):
 RUNNERS = {"codex": run_codex, "claude": run_claude, "agy": run_agy}
 
 
+# ---------------------------------------------------------------- 本机插件目标
+# $CROSS_AI_HOME/plugins/*.py（默认 ~/.cross-ai/plugins，不在仓库里，只在这台电脑上）可以各加一个 --to 目标。
+# 插件目标一律当作「没有工具的模型」：只能 ask / review，读不了文件、跑不了命令、没有会话，材料要贴进问题。
+# 每个文件定义 TARGET = {
+#     "key": "名字",             --to 用的名字（小写字母开头；字母、数字、- 和 _）
+#     "name": "显示名",
+#     "run": run(prompt, opts),  返回 {"ok", "answer", "model", "tokens", "error", "incomplete"}；opts 是 Opts
+#   可选：
+#     "aliases": [...],          --to 也认的名字
+#     "help": (中文, English),   --to 的帮助里写在名字后面
+#     "free": True,              花费那行写「免费」
+#     "cost_base": 0,            启动开销（token），估花费用
+#     "check": check(),          cross-ai check 里这一行写什么
+# }
+# 名字和已有的重了、缺 key / name / run、文件本身出错：提示一句跳过，不影响别的命令。
+PLUGINS = {}
+PLUGIN_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+
+
+def plugin_dir():
+    return xc.data_dir() / "plugins"
+
+
+def load_plugins():
+    """加载本机插件目标（每个进程一次；后台任务的工作进程自己再加载）。"""
+    d = plugin_dir()
+    files = sorted(f for f in d.glob("*.py") if not f.name.startswith(("_", "."))) if d.is_dir() else []
+    for f in files:
+        try:
+            spec = importlib.util.spec_from_file_location(f"cross_ai_plugin_{f.stem}", f)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            add_plugin(getattr(mod, "TARGET", None), f)
+        except Exception as e:
+            note(T(f"本机插件 {xc.shell_path(f)} 没加载，先跳过：{e}", f"Local plugin {xc.shell_path(f)} not loaded; skipped: {e}"))
+
+
+def add_plugin(t, source):
+    if not isinstance(t, dict):
+        raise ValueError(T("文件里没有 TARGET", "the file defines no TARGET"))
+    key = str(t.get("key") or "").strip().lower()
+    names = list(dict.fromkeys([key] + [str(a).strip().lower() for a in t.get("aliases") or []]))
+    name = t.get("name")
+    if not all(PLUGIN_NAME_RE.match(n) for n in names) or not callable(t.get("run")) or not (isinstance(name, str) and name.strip()):
+        raise ValueError(T("TARGET 要有 key（小写字母开头）、name 和 run", "TARGET needs key (starting with a lowercase letter), name and run"))
+    taken = [n for n in names if n in TARGETS or n in HOST_NAMES]
+    if taken:
+        raise ValueError(T(f"名字已经有了：{_sep().join(taken)}", f"name already taken: {_sep().join(taken)}"))
+    PLUGINS[key] = dict(t, key=key, source=str(source))
+    NAMES[key] = name.strip()
+    RUNNERS[key] = _plugin_runner(key, t["run"])
+    xc.COST_BASE[key] = xc.cfg_int(t, "cost_base", 0, 0)
+    for n in names:
+        TARGETS[n] = key
+        xc.VENDOR_KEYS[n] = key  # config.json 的 default_models 也认这些名字
+
+
+def plugin_preface():
+    """插件目标收到的问题前面加的一句：它没有工具，通用提示里「可以读文件、运行命令」的话对它不适用。"""
+    return T(f"{MARK}（给模型：这次调用你没有任何工具，读不了文件、跑不了命令、看不到工作目录；下面说可以读文件、运行命令、"
+             "自己查看改动的话对你都不适用。只根据贴在下面的文字回答；需要但没贴进来的材料，写明缺什么，不要编。）\n",
+             f"{MARK} (For the model: in this call you have no tools at all. You cannot read files, run commands or see the "
+             "working directory; anything below about reading files, running commands or viewing the change yourself does "
+             "not apply to you. Answer only from the text pasted below; if you need material that is not pasted, say what "
+             "is missing instead of making it up.)\n")
+
+
+def _plugin_runner(key, fn):
+    def run_plugin(prompt, o):
+        try:
+            r = fn(plugin_preface() + prompt, o)
+        except Exception as e:  # 插件自己的毛病不能把整个调用弄崩
+            r = {"ok": False, "error": T(f"插件出错：{e!r}", f"plugin error: {e!r}")}
+        r = r if isinstance(r, dict) else {}
+        answer = str(r.get("answer") or "").strip()
+        ok = bool(r.get("ok")) and bool(answer)
+        incomplete = "" if ok else str(r.get("incomplete") or "")
+        error = "" if ok else str(r.get("error") or incomplete or T("没有回答", "no answer"))
+        tokens = xc.as_int(r.get("tokens"))
+        return _result(key, ok, answer if ok else "", str(r.get("model") or o.model or "") or None,
+                       None if tokens is None else str(tokens), None, scrub(error)[0], incomplete)
+    return run_plugin
+
+
+def plugin_ask_checks(args, plug):
+    """--to 里有插件目标（没有工具的模型）时：没有会话、读不了也改不了文件、跑不了命令。"""
+    who = _sep().join(NAMES[t] for t in plug)
+    if args.write:
+        die(T(f"{who} 是本机插件里的模型，读不了也改不了文件，--write 不能交给它。要它出主意就去掉 --write；"
+              "要改文件交给 codex / claude / agy。",
+              f"{who} is a model from a local plugin and cannot read or change files, so --write does not work with it. "
+              "Drop --write to ask for advice, or hand the edit to codex / claude / agy."))
+    if args.resume:
+        die(T(f"{who} 不保存会话，不能 --resume。把前情和追问一起写进问题里重新问。",
+              f"{who} keeps no sessions, so --resume does not work with it. Put the earlier context and your follow-up "
+              "into a new question."))
+    if args.keep:
+        note(T(f"{who} 不保存会话，--keep 对它不起作用。", f"{who} keeps no sessions; --keep has no effect on it."))
+    plugin_allow_note(args.allow_cmd, plug)
+
+
+def plugin_allow_note(cli, plug):
+    if cli and plug:
+        who = _sep().join(NAMES[t] for t in plug)
+        note(T(f"--allow-cmd 对 {who} 不起作用：它跑不了任何命令。", f"--allow-cmd has no effect on {who}: it cannot run any command."))
+
+
+def plugin_help():
+    """--to 帮助里列出的本机插件目标。"""
+    if not PLUGINS:
+        return ""
+    items = []
+    for k, t in PLUGINS.items():
+        h = t.get("help")
+        h = (T(h[0], h[1]) if isinstance(h, (list, tuple)) and len(h) == 2 else str(h)) if h else ""
+        items.append(f"{k}{T('（', ' (')}{h}{T('）', ')')}" if h else k)
+    return T("；本机插件：", "; local plugins: ") + _sep().join(items)
+
+
 def announce_costs(targets, prompt, opts_for):
     """调用之前在 stderr 说一句每家大概花多少 token（xai_common.estimate_cost），返回 {target: 估算}。"""
     est, chars = {}, len(prompt)
@@ -504,6 +627,10 @@ def announce_costs(targets, prompt, opts_for):
         est[t] = n = xc.estimate_cost(t, chars)
         model = T(f"模型 {o.model}", f"model {o.model}") if o.model else T("默认模型", "default model")
         more = T("，另加接着问的那段对话", " plus the resumed conversation") if o.resume else ""
+        if t in PLUGINS and PLUGINS[t].get("free"):
+            note(T(f"预计花费：{NAMES[t]} 免费（本机插件，不占额度），问题约 {n:,} tokens · {model}",
+                   f"Estimated cost: {NAMES[t]} is free (local plugin, no quota); prompt ~{n:,} tokens · {model}"))
+            continue
         note(T(f"预计花费：{NAMES[t]} 约 {n:,} tokens（启动约 {xc.COST_BASE[t]:,} + 问题 {chars:,} 字 ÷ 3{more}）· {model}",
                f"Estimated cost: {NAMES[t]} ~{n:,} tokens (start-up ~{xc.COST_BASE[t]:,} + {chars:,} prompt chars / 3{more}) · {model}"))
     return est
@@ -565,7 +692,9 @@ def header(host, write):
     ]
 
 
-def attach_files(parts, label_paths, cwd):
+def attach_files(parts, label_paths, cwd, skipped=None):
+    """把文件原文贴进 parts。返回 (要额外放行的目录, 隐去的密钥数)；没贴原文的文件（太长、不是纯文本）
+    记进 skipped（给了的话）：本机插件里的模型读不了它们。"""
     extra_dirs, budget, redacted = [], INLINE_LIMIT, 0
     for label, paths in label_paths:
         for p in paths:
@@ -586,6 +715,8 @@ def attach_files(parts, label_paths, cwd):
                 parts += ["", f"## {label}{T('：', ': ')}{path}", "````", text.rstrip(), "````"]
             else:
                 why = T("不是纯文本", "not plain text") if text is None else T("太长，没有贴原文", "too long to paste")
+                if skipped is not None:
+                    skipped.append(f"{path}{T('（', ' (')}{why}{T('）', ')')}")
                 parts += ["", f"## {label}{T('：', ': ')}{path}", T(f"（{why}，请自己读这个文件。）", f"({why}; read the file yourself.)")]
     return extra_dirs, redacted
 
@@ -694,6 +825,9 @@ def cmd_ask(args):
     targets = parse_targets(args.to, host)
     if len(targets) > 1 and (args.write or args.resume):
         die(T("--write 和 --resume 只能交给一家。", "--write and --resume work with one target only."))
+    plug = [t for t in targets if t in PLUGINS]
+    if plug:
+        plugin_ask_checks(args, plug)
     text = sys.stdin.read() if args.prompt == "-" else args.prompt
     if not text.strip():
         die(T("问题是空的。", "The question is empty."))
@@ -714,10 +848,15 @@ def cmd_ask(args):
     else:
         parts = header(host, args.write) + [T(f"工作目录：{cwd}", f"Working directory: {cwd}"), "", T("## 任务", "## Task"),
                                             text.strip()] + sparts
+        skipped = []
         extra_dirs, n = attach_files(parts, ((T("交接说明", "Handoff notes"), args.context or []),
-                                             (T("文件", "File"), args.file or [])), cwd)
+                                             (T("文件", "File"), args.file or [])), cwd, skipped)
         redacted += n
         prompt = "\n".join(parts) + "\n"
+        if skipped and plug:
+            note(T(f"{_sep().join(NAMES[t] for t in plug)} 读不了文件，这些没贴进问题，它看不到：{_sep().join(skipped)}",
+                   f"{', '.join(NAMES[t] for t in plug)} cannot read files, and these were not pasted into the question, "
+                   f"so it will not see them: {_sep().join(skipped)}"))
     if not args.write:  # 可写时不把 skill 的文件夹加给对方（Codex 的 --add-dir 是可写的）
         extra_dirs += [d for d in sdirs if d not in extra_dirs and not (d == cwd or d.startswith(cwd + os.sep))]
     announce_skills(skills, targets)
@@ -1034,6 +1173,7 @@ def cmd_review(args):
     cwd = resolve_cwd(args.cwd)
     allow = allowed_commands(args.allow_cmd, False)  # 审查总是只读
     codex_allow_note(args.allow_cmd, targets)
+    plugin_allow_note(args.allow_cmd, [t for t in targets if t in PLUGINS])
     skills = resolve_skills(args.skill, host, [args.focus or ""], auto=not args.no_auto_skill)
     if args.background and not os.environ.get(xc.JOB_ENV):
         return start_job("review", targets, cwd, None)
@@ -1057,10 +1197,29 @@ def cmd_review(args):
             return Opts(info["root"], False, args.model or xc.default_model(t), args.effort, args.timeout,
                         dirs, schema=REVIEW_SCHEMA if (t == "codex" and REVIEW_SCHEMA.exists()) else None,
                         allow=allow)
-        results = run_many(targets, prompt, opts_for)
+        callees, not_sent = targets, {}
+        plug = [t for t in targets if t in PLUGINS]
+        if plug and not inline:
+            # 插件里的模型读不了补丁文件，只能看贴进问题的 diff：太长就不发给它（别的几家照常审）
+            who = _sep().join(NAMES[t] for t in plug)
+            why = T(f"改动有 {len(info['patch']):,} 字，超过能贴进问题的 {DIFF_INLINE_LIMIT:,} 字；{who} 读不了文件，审不了。"
+                    "缩小范围（--commit 只审一个提交、--base 换一个更近的提交），或者换一家。",
+                    f"The change is {len(info['patch']):,} characters, more than the {DIFF_INLINE_LIMIT:,} that can be "
+                    f"pasted into the prompt, and {who} cannot read files. Narrow it (--commit for one commit, --base with "
+                    "a closer commit) or use another reviewer.")
+            if len(plug) == len(targets):
+                die(why)
+            note(why)
+            callees = [t for t in targets if t not in PLUGINS]
+            for t in plug:
+                not_sent[t] = dict(_result(t, False, error=why, incomplete=T("改动太长，没发给它", "diff too long; not sent")),
+                                   seconds=0, est_tokens=0)
+        got = {r["target"]: r for r in run_many(callees, prompt, opts_for)}
+        results = [got.get(t) or not_sent[t] for t in targets]
     for r in results:
         r["review"] = parse_review(r["answer"]) if r["ok"] else None
-        log_call("review", host, r, info["root"], len(prompt), opts_for(r["target"]))
+        if r["target"] not in not_sent:  # 没发出去的不记调用
+            log_call("review", host, r, info["root"], len(prompt), opts_for(r["target"]))
     if args.json:
         print(json.dumps({"scope": info["desc"], "root": info["root"], "reviewers": [
             {k: r.get(k) for k in ("target", "model", "seconds", "est_tokens", "tokens", "ok", "incomplete", "error", "review")}
@@ -1245,6 +1404,14 @@ def cmd_check(args):
             except ImportError:
                 login = "?"
         print(f"{NAMES[name]:<12} {ver:<28} {login}")
+    for key, t in PLUGINS.items():
+        line = None
+        if callable(t.get("check")):
+            try:
+                line = str(t["check"]())
+            except Exception as e:  # 插件的检查坏了不影响 check
+                line = T(f"检查出错：{e!r}", f"check failed: {e!r}")
+        print(f"{NAMES[key]:<12} " + (line or T(f"本机插件（{xc.shell_path(t['source'])}）", f"local plugin ({xc.shell_path(t['source'])})")))
     print(f"{'git':<12} {T('有', 'found') if find_bin('git') else T('没有（review 要用）', 'missing (review needs it)')}")
     try:
         import xai_quota
@@ -1320,6 +1487,7 @@ def load_extensions(sub, names=None):
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "_job":
         return _job_worker(sys.argv[2])
+    load_plugins()
     ap = argparse.ArgumentParser(prog="cross-ai", description=T(
         "用官方命令行在 Claude Code / Codex / Antigravity 之间互相调用、交接对话、看额度、同步规则和 MCP",
         "Call, review and hand off between Claude Code, Codex and Antigravity through their official CLIs; "
@@ -1329,7 +1497,8 @@ def main():
 
     def common(p, write=True):
         p.add_argument("--to", required=True, help=T("交给谁：codex、claude、agy；逗号分隔可以同时问几家",
-                                                     "Target: codex, claude or agy; comma-separate to ask several at once"))
+                                                     "Target: codex, claude or agy; comma-separate to ask several at once")
+                       + plugin_help())
         p.add_argument("--from", dest="frm", choices=["claude", "codex", "agy"],
                        help=T("你自己是谁（不写就自动判断）", "Which app you are (detected automatically if omitted)"))
         p.add_argument("--cwd", help=T("对方的工作目录（默认当前目录）", "Working directory for the other app (default: current directory)"))

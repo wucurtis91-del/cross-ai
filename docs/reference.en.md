@@ -24,7 +24,35 @@ Everything is optional. A missing or broken file counts as empty.
 
 Environment variables: `CROSS_AI_HOME` (data directory, default `~/.cross-ai`), `CROSS_AI_LANG` (`en` / `zh`), `CODEX_HOME` (default `~/.codex`), `CROSS_AI_CODEXBAR` (if the CodexBar CLI lives elsewhere), `CROSS_AI_DEPTH` (set by cross-ai for child processes; ≥ 1 means no further calls).
 
-The data directory also holds `calls.jsonl` (call log), `jobs/`, `quota/`, `transfers/` (transcripts for Antigravity to read; the latest 20 are kept), `sync/` (sync state, card data, locks), `rules.md`, `skill-en/` and `backups/skills/` (skills replaced by `skills sync`).
+The data directory also holds `calls.jsonl` (call log), `jobs/`, `quota/`, `transfers/` (transcripts for Antigravity to read; the latest 20 are kept), `sync/` (sync state, card data, locks), `rules.md`, `skill-en/` `backups/skills/` (skills replaced by `skills sync`) and `plugins/` (local plugin targets, below).
+
+## Local plugin targets: `~/.cross-ai/plugins/*.py`
+
+A `--to` target only for your own machine (say, a model running locally) goes in a plugin file in the data dir's `plugins/` folder, with no change to the repository. On every start cross-ai loads the `*.py` files there in file-name order (files starting with `_` or `.` are skipped); a plugin that is broken, lacks a field or reuses an existing name is skipped with a note and does not affect the rest.
+
+Plugin targets are always treated as **models without tools**: `ask` / `review` only; they cannot read files, run commands or keep sessions. So `--write` and `--resume` are errors and `--keep` / `--allow-cmd` have no effect; the prompt starts with a line saying it has no tools and must answer from the pasted text; `--file` / `--context` inputs that were not pasted are listed on standard error; for review the diff must be pasted in whole, and over 80k characters it is not sent (an error if it is the only reviewer, a "not completed" section next to the others). `transfer`, `quota`, `rules` and `mcp` do not know plugin targets.
+
+Each file defines a `TARGET`:
+
+```python
+def run(prompt, opts):          # opts has model, effort, timeout, cwd, ... (model comes from default_models if --model is not given)
+    ...
+    return {"ok": True, "answer": "the answer", "model": "model name", "tokens": 123}
+    # failure: {"ok": False, "error": "reason for people", "incomplete": "short reason it did not finish (optional)"}
+
+TARGET = {
+    "key": "mymodel",                     # the --to name: starts with a lowercase letter; letters, digits, - and _
+    "name": "My model",                   # display name
+    "run": run,
+    "aliases": ["mm"],                    # optional: other names --to accepts
+    "help": ("中文说明", "English help"), # optional: shown in the --to help
+    "free": True,                         # optional: the cost line says "free"
+    "cost_base": 0,                       # optional: start-up overhead in tokens, for the estimate
+    "check": lambda: "running",           # optional: its line in cross-ai check
+}
+```
+
+An exception from `run` becomes that target's failure instead of crashing the call; likely secrets in answers and errors are redacted as usual. Config `default_models` also accepts plugin names and aliases. Plugins are plain Python code: like `config.json`, only put there what you wrote and trust.
 
 ## Design choices
 

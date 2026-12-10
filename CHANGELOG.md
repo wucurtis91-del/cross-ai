@@ -2,6 +2,8 @@
 
 ## 未发布 / Unreleased
 
+- 本机插件目标：`~/.cross-ai/plugins/*.py`（数据目录里，不在仓库里）可以各加一个 `--to` 目标，比如本机跑的模型。插件目标当作没有工具的模型：只能 `ask` / `review`（diff 整段贴进问题，太长就不发给它），`--write` / `--resume` 报错，问题前面说明它没有工具；`ask --help`、`check` 会列出来，坏掉的插件提示一句跳过。写法见 `docs/reference.md`。
+- Local plugin targets: each `~/.cross-ai/plugins/*.py` (in the data dir, not the repository) can add a `--to` target, such as a model running on your machine. Plugin targets are treated as models without tools: `ask` / `review` only (the diff is pasted in, and not sent if too long), `--write` / `--resume` are errors, and the prompt says it has no tools; `ask --help` and `check` list them, and a broken plugin is skipped with a note. See `docs/reference.en.md`.
 - skill 不共用时也能交接：大多数人三家的 skill 文件夹是分开的，cross-ai 不再默认对方也有你在用的 skill。
   - 新命令 `skills status` / `skills sync`：对照每个 skill 在三家有没有、内容一不一样（同一个文件夹算「共用」）；`sync` 默认只打印，`--apply` 才把缺的复制过去（副本记下来源，原件改了下次更新，手改过的不覆盖）或链接过去（你已经靠链接共用的照样建链接）；几家内容不同时要 `--from … --force`，换下来的先备份。跳过缺 frontmatter 的、太大的、插件和各家自带的；配置项 `skills_ignore`。
   - `ask` / `review` 加 `--skill 名字`：把这个 skill 的 SKILL.md 原文附给对方（只读时把它的文件夹也给对方读）；问题里写了 `/名字`、`$名字`、「名字 skill」的自动附上（`--no-auto-skill` 关掉）。被调用的 Claude 和 Antigravity 本来就不加载 skill 列表，装了也看不到。

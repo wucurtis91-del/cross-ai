@@ -24,7 +24,35 @@
 
 环境变量：`CROSS_AI_HOME`（数据目录，默认 `~/.cross-ai`）、`CROSS_AI_LANG`（`en` / `zh`）、`CODEX_HOME`（默认 `~/.codex`）、`CROSS_AI_CODEXBAR`（CodexBar 命令行装在别处时）、`CROSS_AI_DEPTH`（cross-ai 自己设给子进程，≥ 1 时不能再转调）。
 
-数据目录里还有：`calls.jsonl`（调用记录）、`jobs/`、`quota/`、`transfers/`（给 Antigravity 读的记录，最多留 20 份）、`sync/`（同步状态、交接卡数据、锁）、`rules.md`、`skill-en/`、`backups/skills/`（`skills sync` 换下来的 skill）。
+数据目录里还有：`calls.jsonl`（调用记录）、`jobs/`、`quota/`、`transfers/`（给 Antigravity 读的记录，最多留 20 份）、`sync/`（同步状态、交接卡数据、锁）、`rules.md`、`skill-en/`、`backups/skills/`（`skills sync` 换下来的 skill）、`plugins/`（本机插件目标，见下）。
+
+## 本机插件目标：`~/.cross-ai/plugins/*.py`
+
+只给自己这台电脑加的 `--to` 目标（比如本机跑的模型），写成插件放在数据目录的 `plugins/` 里，不用改仓库。cross-ai 每次启动按文件名顺序加载这里的 `*.py`（`_` 或 `.` 开头的不加载）；某个插件坏了、缺字段、名字和已有的重了，提示一句跳过，不影响别的。
+
+插件目标一律当作**没有工具的模型**：只能 `ask` / `review`，读不了文件、跑不了命令、没有会话。所以 `--write`、`--resume` 直接报错，`--keep`、`--allow-cmd` 对它不起作用；问题前面会加一句「你没有工具，只根据贴进来的文字回答」；`--file` / `--context` 没贴进去的会在标准错误里列出；审查时 diff 必须整段贴进问题，超过 8 万字就不发给它（只问它一家时报错，和别家一起时它那一节写「没有完成」）。`transfer`、`quota`、`rules`、`mcp` 不认插件目标。
+
+每个文件定义一个 `TARGET`：
+
+```python
+def run(prompt, opts):          # opts 有 model、effort、timeout、cwd 等（--model 没写时是 default_models 里配的）
+    ...
+    return {"ok": True, "answer": "回答正文", "model": "模型名", "tokens": 123}
+    # 失败：{"ok": False, "error": "给人看的原因", "incomplete": "没完成的简短原因（可选）"}
+
+TARGET = {
+    "key": "mymodel",                     # --to 用的名字：小写字母开头，字母、数字、- 和 _
+    "name": "My model",                   # 显示名
+    "run": run,
+    "aliases": ["mm"],                    # 可选：--to 也认的名字
+    "help": ("中文说明", "English help"), # 可选：写在 --to 帮助里
+    "free": True,                         # 可选：花费那行写「免费」
+    "cost_base": 0,                       # 可选：启动开销（token），估花费用
+    "check": lambda: "在运行",            # 可选：cross-ai check 里这一行
+}
+```
+
+`run` 抛出的异常会变成这一家的失败，不会让整个调用崩掉；回答和报错里疑似密钥的东西照样隐去。配置项 `default_models` 也认插件的名字和别名。插件是普通 Python 代码，和 `config.json` 一样只放你自己写的、信得过的。
 
 ## 设计取舍
 
