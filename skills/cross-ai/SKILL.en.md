@@ -1,6 +1,6 @@
 ---
 name: cross-ai
-description: Call and hand off between Claude Code, Codex and Antigravity. Uses each vendor's official CLI to hand a question, a code review or a whole task to another app (ask several at once, run in the background, follow up), move a whole conversation to any other of the three and continue there (any direction), show the remaining quota of all three, and sync one shared rules file and MCP servers to all three. With sync installed, it can also look up what the user just discussed in the other two apps and how far it got (a handoff card per conversation, HANDOFF.md with the latest of each, newly saved memories). Use when the user says "ask Codex / Gemini / Claude", "have another one look at / double-check / review this", "get a second opinion", "all three take a look", "give this to Codex", "continue this in Codex / Claude / Antigravity", "that thing I just said in Antigravity", "how far did it get over there", "which one has quota left", "Claude is almost out of quota, switch", "use the same rules in all three", "add this MCP server to the other two". Only official clients and their own logins; never forwards login tokens or rotates accounts.
+description: Call and hand off between Claude Code, Codex and Antigravity. Uses each vendor's official CLI to hand a question, a code review or a whole task to another app (ask several at once, run in the background, follow up), move a whole conversation to any other of the three and continue there (any direction), show the remaining quota of all three, and sync one shared rules file and MCP servers to all three, and compare and fill in the three apps' personal skills (no shared skill folder needed; when handing work over, the skill instructions the other app lacks go along). With sync installed, it can also look up what the user just discussed in the other two apps and how far it got (a handoff card per conversation, HANDOFF.md with the latest of each, newly saved memories). Use when the user says "ask Codex / Gemini / Claude", "have another one look at / double-check / review this", "get a second opinion", "all three take a look", "give this to Codex", "continue this in Codex / Claude / Antigravity", "that thing I just said in Antigravity", "how far did it get over there", "which one has quota left", "Claude is almost out of quota, switch", "use the same rules in all three", "add this MCP server to the other two", "does Codex have this skill", "install this skill in the other two", "the three have different skills". Only official clients and their own logins; never forwards login tokens or rotates accounts.
 ---
 
 # cross-ai: call and hand off between the three
@@ -50,10 +50,13 @@ cross-ai statusline install                          # let the Claude Code statu
 cross-ai rules status                                # is the shared rules block in sync in all three global instruction files
 cross-ai mcp status                                  # which MCP servers each app has
 cross-ai mcp sync                                    # the official commands that would add missing servers (prints only; --apply runs them)
+cross-ai ask --to codex --skill daily-practice "set a paper with this skill"   # attach the skill's instructions (the other app may not have it)
+cross-ai skills status                               # which app has each skill, and whether they match
+cross-ai skills sync                                 # how to fill in missing skills (prints only; --apply makes the changes)
 cross-ai check                                       # are the three installed and logged in
 ```
 
-Common `ask` options: `--cwd DIR` (the other app's working directory), `--file PATH` (paste the file's content, repeatable), `--context PATH` (handoff notes), `--write` (allow file changes; one target only), `--model` (default: what config `default_models` sets for that app), `--effort low|medium|high`, `--timeout SECONDS` (default 900), `--out PATH`.
+Common `ask` options: `--cwd DIR` (the other app's working directory), `--file PATH` (paste the file's content, repeatable), `--context PATH` (handoff notes), `--skill NAME` (attach a skill's instructions; see "The other app may not have your skills" below), `--write` (allow file changes; one target only), `--model` (default: what config `default_models` sets for that app), `--effort low|medium|high`, `--timeout SECONDS` (default 900), `--out PATH`.
 
 `--allow-cmd "git log"` (for `ask` and `review`, repeatable): lets the other app run commands that start with this prefix (compared word by word, so `git log` also allows `git log --oneline`). By default Antigravity and Claude cannot run a single terminal command here; add it only when they need to run tests or look at git history themselves. Codex's read-only sandbox already runs read-only commands, so it has no effect there. In read-only mode, prefixes that can change files or run arbitrary code are refused (`rm`, `mv`, `sed`, `find`, `git push`/`commit`/`checkout`, interpreters such as `python`, file writers such as `curl`/`tar`, package installs such as `npm install`, anything containing `>` `;` `|` `&`).
 
@@ -112,6 +115,17 @@ With sync installed, when your own app's tightest window is down to 15% or less 
 - `cross-ai mcp`: `status` prints a server × app table; `sync` by default only prints the official commands it would run (`claude mcp add-json -s user`, `codex mcp add`, `agy mcp add`); `--apply` runs them. Servers that already exist under the same name are left alone; servers with literal env or header values are skipped by default (`--include-env` syncs them; the values are always masked); bundled servers and names in config `mcp_ignore` are ignored.
 - Both commands change the user's configuration: show the user `status` / `--dry-run` first, and **apply only after the user agrees**.
 
+## The other app may not have your skills
+
+Most people keep each app's skills separately (Claude `~/.claude/skills`, Codex `$CODEX_HOME/skills`, Antigravity `~/.gemini/config/skills`), not in one shared folder. So **do not assume the other app has the skill you are using, or the same version of it**; and when called, Claude and Antigravity do not load their skill lists anyway.
+
+- When an `ask` / `review` task follows a skill, add `--skill NAME` (repeatable). The script attaches that SKILL.md and, in read-only calls, lets the other app read its folder. Skills named in the task as `/NAME`, `$NAME` or "NAME skill" are attached automatically (`--no-auto-skill` turns that off); merely mentioning the word does not count. Standard error says whether each target has the skill.
+- After a `transfer`, the script lists the skills used in the conversation that the target lacks or has in another version (the handoff card says so too, with each SKILL.md's location). Pass that on to the user; if they want the target to have them from now on, show them `cross-ai skills sync --only NAME --to TARGET` first, and **add `--apply` only after they agree**.
+- If a handoff card or the hook background says "Skills used: X (not installed here; instructions: …)", read that SKILL.md before continuing with X; do not pretend you have it.
+- `cross-ai skills status`: which app has each skill and whether the contents match ("shared" = the very same folder, "copy" = copied by cross-ai).
+- `cross-ai skills sync`: prints what it would do; `--apply` does it. Missing skills are copied with a note of where they came from (when the original changes, the next sync updates the copy; a copy edited by hand is left alone); skills the user already shares through links get a link to the same place (`--link` / `--copy` to choose). When several apps have different copies, nothing happens unless `--from APP --force` (the replaced one is backed up). This changes the user's skill folders: **show the dry run first, and `--apply` only after they agree**.
+- Plugin and built-in skills are not synced; cross-ai itself is installed with `install.sh`. A SKILL.md that uses an MCP tool (`mcp__…`) still cannot do those steps without that server; sync points that out (see `cross-ai mcp status`).
+
 ## Handoff: how to lose less information
 
 Calling across apps always loses something: your reasoning and tool-call details do not come along; the other app sees only the text you write to it and the files it reads itself. So:
@@ -126,7 +140,7 @@ Calling across apps always loses something: your reasoning and tool-call details
    # Limits (read-only or which files it may change, what not to do)
    ```
 
-2. Give raw material as paths or paste it with `--file`; do not paraphrase it in your own words.
+2. Give raw material as paths or paste it with `--file`; do not paraphrase it in your own words. If the other app should follow a skill, add `--skill`; naming the skill is not enough.
 3. Do not paste the whole chat history: it is expensive, slow, and carries your bias along.
 
 ## After you get the answer

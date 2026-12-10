@@ -4,20 +4,26 @@
     build_card(session, transcript=None) -> card      transcript：完整记录的路径（默认 session["path"]）
     render_card(card, lang=None, limit=1500) -> str   Markdown，不超过 limit 个字符；lang 为 zh / en，默认跟界面语言
 
-card = {kind, id, title, cwd, branch, updated, goal, latest_ask, status, files, files_more, commands, todos,
+card = {kind, id, title, cwd, branch, updated, goal, latest_ask, status, files, files_more, commands, todos, skills,
         transcript, resume, automated}
     goal：第一句像样的用户发言（≤200 字）；latest_ask：最后一句用户发言（和 goal 是同一句时为空）；
     status：助手最后一段文字（≤600 字）；files：改过的文件（去重，在 cwd 里的写相对路径，最多 15 个，
     files_more 是没列出来的个数；临时目录、草稿区里的不算，见 is_scratch_path）；commands：最后 5 条命令
     （家目录在引号外写成 ~、引号里写成 $HOME；很长的纯变量赋值行只留变量名）；todos：最后一份待办清单里没做完的
-    [{text, status}]；updated：最后活动时间（UTC）。卡片是纯 JSON，可以存盘再渲染。
+    [{text, status}]；skills：用到的 skill [{name, path}]（path 是它的 SKILL.md，找不到时为空；最近用的在后，最多 8 个）；
+    updated：最后活动时间（UTC）。卡片是纯 JSON，可以存盘再渲染。
+
+render_card 给了 reader（claude / codex / agy，读这张卡的那一家）时，卡上用到的 skill 里那家没装的会注明，并给出 SKILL.md
+的位置：大多数人三家的 skill 文件夹是分开的，接手的一方不一定有原来那家用的 skill。
 """
+import contextlib
 import os
 import re
 import shlex
 from datetime import datetime, timezone
 
 import xai_common as xc
+import xai_skills as xs
 import xai_transcripts as xt
 
 CARD_LIMIT = 1500
@@ -31,7 +37,9 @@ TOOL_LINE_RE = re.compile(r"^\[(?:工具|tool)\] .*(?:\n|$)", re.M)
 CODEX_IMPORT_MARKER = "<EXTERNAL SESSION IMPORTED>"  # Codex 导入别家对话后写的一条助手消息
 NOTE_END_RE = re.compile(r"(?:用户会接着往下聊。|段对话。|continue from here\.|were left out\.)$")
 GOAL_MAX, ASK_MAX, STATUS_MAX, TITLE_MAX = 200, 300, 600, 80
-FILES_MAX, COMMANDS_MAX, COMMAND_LEN, TODOS_MAX, TODO_LEN, PATH_SHOW = 15, 5, 200, 10, 120, 90
+FILES_MAX, COMMANDS_MAX, COMMAND_LEN, TODOS_MAX, TODO_LEN, PATH_SHOW, SKILLS_MAX = 15, 5, 200, 10, 120, 90, 8
+# 会话的 kind -> skill 那边的叫法（按名字找 skill 时先找这家的）
+VENDOR_OF_KIND = {"Claude": "claude", "Codex": "codex", "Antigravity": "agy"}
 # 第一句是这些（寒暄、催促）时，目标往后找
 TRIVIAL = {"hi", "hello", "hey", "yo", "ok", "okay", "yes", "no", "continue", "go", "go on", "thanks", "thank you",
            "你好", "您好", "在吗", "在不在", "继续", "继续吧", "好", "好的", "嗯", "是", "对", "谢谢", "开始", "开始吧"}
@@ -47,12 +55,13 @@ _WORD_BREAK = " \t\n;|&(<>"  # 家目录跟在这些字符后面（又不在引�
 _MID_WORD = "=:,"  # 跟在这些字符后面是词中间（--file=…、PATH=…:…），只能写成 $HOME
 
 # 渲染时放不下就一级一级缩：进展、目标、要求的字数，文件 / 命令 / 待办的条数，每条命令的字数
+# skills：最多列几个用到的 skill；skill_paths：没给 reader 时要不要带 SKILL.md 的位置（给了 reader 时只给它没装的带）
 _LEVELS = (
-    {"status": 600, "goal": 200, "ask": 300, "files": 15, "cmds": 5, "cmd": 200, "todos": 10},
-    {"status": 400, "goal": 200, "ask": 200, "files": 10, "cmds": 3, "cmd": 120, "todos": 6},
-    {"status": 250, "goal": 150, "ask": 150, "files": 6, "cmds": 2, "cmd": 80, "todos": 4},
-    {"status": 150, "goal": 100, "ask": 100, "files": 3, "cmds": 1, "cmd": 60, "todos": 2},
-    {"status": 80, "goal": 80, "ask": 60, "files": 0, "cmds": 0, "cmd": 0, "todos": 0},
+    {"status": 600, "goal": 200, "ask": 300, "files": 15, "cmds": 5, "cmd": 200, "todos": 10, "skills": 8, "skill_paths": True},
+    {"status": 400, "goal": 200, "ask": 200, "files": 10, "cmds": 3, "cmd": 120, "todos": 6, "skills": 6, "skill_paths": True},
+    {"status": 250, "goal": 150, "ask": 150, "files": 6, "cmds": 2, "cmd": 80, "todos": 4, "skills": 4, "skill_paths": False},
+    {"status": 150, "goal": 100, "ask": 100, "files": 3, "cmds": 1, "cmd": 60, "todos": 2, "skills": 3, "skill_paths": False},
+    {"status": 80, "goal": 80, "ask": 60, "files": 0, "cmds": 0, "cmd": 0, "todos": 0, "skills": 2, "skill_paths": False},
 )
 
 _LABELS = {
@@ -69,6 +78,10 @@ _LABELS = {
     "todos": ("没做完的待办", "Open todos"),
     "in_progress": ("进行中", "in progress"),
     "pending": ("待办", "todo"),
+    "skills": ("用到的 skill", "Skills used"),
+    "skill_missing": ("你这边没装，说明在 {p}", "not installed here; instructions: {p}"),
+    "skill_missing_nopath": ("你这边没装", "not installed here"),
+    "skill_differs": ("你这边的版本不同，原来那份在 {p}", "your copy differs; the original: {p}"),
     "transcript": ("完整记录", "Full transcript"),
     "resume": ("接着聊", "Resume"),
 }
@@ -243,10 +256,13 @@ def build_card(session, transcript=None):
     gi = next((i for i, u in enumerate(users) if not _is_trivial(u)), 0)
     status = next((x for t in reversed(turns) if t.get("role") == "assistant"
                    for x in [reply_text(t.get("text"))] if x), "")
-    files, commands, todos = {}, [], None
+    files, commands, todos, skills = {}, [], None, {}
     finished = False  # 桌面版正常收尾（wrap_up）过、之后没再动清单：界面上全打了勾，卡片不列待办
     for t in turns:
         for tool in t.get("tools") or []:
+            for sk in tool.get("skills") or []:
+                old = skills.pop(sk["name"], None)  # 最近用的排到后面
+                skills[sk["name"]] = (sk.get("path") or (old or ("", ""))[0], sk.get("via") or (old or ("", ""))[1])
             for p in tool.get("paths") or []:
                 full = os.path.join(cwd, p) if cwd and os.path.isabs(cwd) and not os.path.isabs(str(p)) else str(p)
                 if is_scratch_path(full):  # 临时文件、草稿区：接手的人用不上
@@ -274,16 +290,63 @@ def build_card(session, transcript=None):
         "latest_ask": _cut(users[-1], ASK_MAX) if len(users) - 1 > gi else "",
         "status": _cut(status, STATUS_MAX), "files": files[-FILES_MAX:], "files_more": max(0, len(files) - FILES_MAX),
         "commands": commands[-COMMANDS_MAX:], "todos": open_todos[:TODOS_MAX],
+        "skills": _skill_paths(list(skills.items())[-SKILLS_MAX:], VENDOR_OF_KIND.get(session.get("kind"))),
         "transcript": str(transcript or session.get("path") or ""), "resume": session.get("resume") or "",
         "automated": bool(session.get("automated")),
     }
+
+
+def _skill_paths(items, vendor):
+    """[(名字, (SKILL.md 路径或空, via))] -> [{name, path}]。
+    读过的 SKILL.md（via=read）只收在三家 skill 文件夹（含它们链到的地方）里的：查资料时读了别人仓库里的不算用了它。
+    没有路径的（Claude 的 Skill 工具、用户输入的命令只记名字）按名字找一下，先找原来那家的，「插件:名字」的才找插件目录；
+    用户输入的命令找不到就不算（可能只是自定义命令），Skill 工具的照样列（Claude 自带的 skill 在磁盘上找不到）。"""
+    out = []
+    for name, (path, via) in items:
+        try:
+            if path:
+                if via == "read" and not xs.is_skill_path(path):
+                    continue
+            else:
+                e = xs.find(name, prefer=vendor, plugins=":" in name)
+                path = e["skill_md"] if e else ""
+                if not e and via == "typed":
+                    continue
+        except Exception:  # 找不到、读不了都不挡卡片
+            if via != "tool":
+                continue
+        out.append({"name": name, "path": xc.redact(path)})
+    return out
+
+
+def _skill_items(card, lv, reader, compare, en):
+    """「用到的 skill」那一行的各项文字。"""
+    out = []
+    for sk in (card.get("skills") or [])[-lv["skills"]:] if lv["skills"] else []:
+        name, path = sk.get("name") or "", sk.get("path") or ""
+        if not name:
+            continue
+        note = ""
+        if reader:
+            st = "same"
+            with contextlib.suppress(Exception):
+                ref = {"path": os.path.dirname(path)} if compare and path else None
+                st = xs.status_for(reader, name, ref)
+            if st == "missing":
+                note = (_LABELS["skill_missing"][en].format(p=_tilde(path)) if path else _LABELS["skill_missing_nopath"][en])
+            elif st == "differs":
+                note = _LABELS["skill_differs"][en].format(p=_tilde(path))
+        elif path and lv["skill_paths"]:
+            note = _tilde(path)
+        out.append(name + ((f" ({note})" if en else f"（{note}）") if note else ""))
+    return out
 
 
 def _code(s):
     return f"`` {s} ``" if "`" in s else f"`{s}`"
 
 
-def _render(card, lang, lv):
+def _render(card, lang, lv, reader=None, compare=False):
     en = lang == "en"
     L = {k: v[1 if en else 0] for k, v in _LABELS.items()}
     sep, semi, colon = (", ", "; ", ": ") if en else ("、", "；", "：")
@@ -310,6 +373,9 @@ def _render(card, lang, lv):
     if todos:
         out.append(f"- {L['todos']}{colon}" + semi.join(
             f"[{L['in_progress'] if t.get('status') == 'in_progress' else L['pending']}] {t.get('text')}" for t in todos))
+    skills = _skill_items(card, lv, reader, compare, int(en))
+    if skills:
+        out.append(f"- {L['skills']}{colon}{sep.join(skills)}")
     if card.get("transcript"):
         out.append(f"- {L['transcript']}{colon}{_tilde(card['transcript'])}")
     if card.get("resume"):
@@ -328,14 +394,16 @@ def _en_marks(v):
     return v
 
 
-def render_card(card, lang=None, limit=CARD_LIMIT):
-    """交接卡 -> Markdown（一个 ## 小节）。超过 limit 个字符时依次少放内容，最后硬截断。"""
+def render_card(card, lang=None, limit=CARD_LIMIT, reader=None, compare=False):
+    """交接卡 -> Markdown（一个 ## 小节）。超过 limit 个字符时依次少放内容，最后硬截断。
+    reader：读这张卡的那一家（claude / codex / agy），给了就注明卡上用到的 skill 里它没装的；
+    compare：同名的也比一下内容（要读文件算哈希，钩子里不用）。"""
     lang = "en" if str(lang or xc.lang()).lower().startswith("en") else "zh"
     if lang == "en":
         card = _en_marks(card)
     text = ""
     for lv in _LEVELS:
-        text = _render(card, lang, lv)
+        text = _render(card, lang, lv, reader, compare)
         if len(text) <= limit:
             return text
     return text[: max(0, limit - 1)] + "…"

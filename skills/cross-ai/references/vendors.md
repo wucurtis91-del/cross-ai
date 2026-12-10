@@ -2,7 +2,7 @@
 
 最后核对：2026-12-03。版本：Codex CLI 0.162.0-alpha、Claude Code 2.1.295、Antigravity CLI（agy）1.5.22。
 各家更新很快，参数对不上时先看 `<命令> --help`，再改 `scripts/` 里对应的模块（调用在 `cross_ai.py`，记录解析在 `xai_transcripts.py`，
-转交在 `xai_transfer.py`，额度在 `xai_quota.py`，规则在 `xai_rules.py`，MCP 在 `xai_mcp.py`，同步钩子在 `sync/ai_sync.py`）。
+转交在 `xai_transfer.py`，额度在 `xai_quota.py`，规则在 `xai_rules.py`，MCP 在 `xai_mcp.py`，skill 对照在 `xai_skills.py`，同步钩子在 `sync/ai_sync.py`）。
 
 ## Codex（`codex exec`）
 
@@ -124,6 +124,18 @@
 - 全局说明：Antigravity 读 `~/.gemini/GEMINI.md`、`~/.gemini/AGENTS.md` 和 `~/.gemini/config/` 下的同名文件；`cross-ai rules` 只管 `~/.gemini/config/AGENTS.md`。`~/.gemini/config/rules/*.md` 里开头写了 `trigger: always_on`（YAML frontmatter）的每次都读，摘要文件放这里。
 - 这些规则加起来大约只有 2 万 token 的预算，所以 `cross-ai rules` 的母本超过约 40 KB 会提醒，摘要文件控制在 6 KB 以内。
 - 钩子在 `~/.gemini/config/hooks.json`：cross-ai 加一个 `cross-ai-sync` 组，`PreInvocation` 和 `Stop` 各一条命令（超时 10 秒）；附加内容用 `{"injectSteps": [{"systemMessage": {"systemMessage": "…"}}]}`，`Stop` 回 `{"decision": "allow"}`。
+
+## 三家的 skill
+
+| | 个人 skill（cross-ai skills 只管这里） | 自带 / 插件（只在按名字找时用） | 记录里怎么看出用了哪个 skill |
+|---|---|---|---|
+| Claude Code | `~/.claude/skills/<名字>/SKILL.md` | 插件：`~/.claude/plugins/**`（名字叫「插件:skill」；插件根目录就是 skill 时 SKILL.md 在版本号文件夹里） | assistant 的 `tool_use` `{"name": "Skill", "input": {"skill": "名字"}}`；用户输入 `/名字` 时记录里是 `<command-name>名字</command-name>`（内置命令带斜杠，skill 不带）；也可能直接 Read 某个 SKILL.md |
+| Codex | `$CODEX_HOME/skills/<名字>/SKILL.md` | `$CODEX_HOME/skills/.system/`、`$CODEX_HOME/plugins/cache/**/skills/<名字>/` | 系统提示里只列出 skill 和路径；用的时候自己 `cat` / `sed -n` 那个 SKILL.md（`exec_command`，新版是 `custom_tool_call` 名为 `exec` 的一段脚本里调 `tools.exec_command`） |
+| Antigravity | `~/.gemini/config/skills/<名字>/SKILL.md`（项目里是 `.agents/skills/`） | `~/.gemini/antigravity/builtin/skills/`、`~/.gemini/config/plugins/` | `read_file`，参数 `Path` 是那个 SKILL.md（值是 JSON 编码过的字符串） |
+
+- 三家都要求 SKILL.md 开头的 YAML frontmatter 有 `name` 和 `description`；Antigravity 1.5 和 Codex 会丢掉没有的（agy 程序里的说明原话是 drops those）。
+- 被 cross-ai 调用时：Claude 加了 `--disable-slash-commands`（不加载 skill 列表，省几十万 token），Antigravity 也加了 `--disable-slash-commands`；只读的 Codex 关了 plugins（插件带的 skill 跟着没了），个人 skill 照常列出。所以 `ask --skill` 一律把 SKILL.md 原文附过去，不靠对方自己有。
+- 新装的 skill 要开新对话才出现；Antigravity 有 `/skills reload`。
 
 ## 三家的 `mcp add`
 

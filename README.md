@@ -24,6 +24,7 @@
 - `quota` + `statusline`：三家每个额度窗口还剩多少、什么时候重置、哪家最宽裕（不花额度）。
 - `rules`：一份母本规则同步进三家的全局说明。
 - `mcp`：三家各配了哪些 MCP 服务器的对照表，缺的用各家官方命令补上。
+- `skills`：三家的 skill 不用放在同一个文件夹：对照每个 skill 三家有没有、内容一不一样，缺的复制或链接过去；交接时（`ask --skill`、`transfer`、交接卡）把对方没有的 skill 说明一起带上。
 - `check`：三家装了没、登录了没。
 
 **对话同步**（可选，`sync/ai_sync.py`）
@@ -70,7 +71,7 @@ cross-ai check                                # 三家装了没、登录了没
 | 几家同时审查 + 对照 | ✓ | 部分 | — |
 | 对话同步、切换时自动带上背景 | ✓ | — | — |
 | 整段交接到另一家 | ✓（Claude Code → Codex 走官方接口，其余方向合成会话） | 仅 Codex 官方插件（Claude Code → Codex） | — |
-| 三家额度、共用规则、MCP 对照 | ✓ | — | — |
+| 三家额度、共用规则、MCP 和 skill 对照 | ✓ | — | — |
 | 登录 | 各家官方客户端自己的登录 | 同左 | 抽出 OAuth 令牌转发，违反多家条款，有封号风险 |
 
 ## 原则
@@ -87,7 +88,7 @@ cross-ai check                                # 三家装了没、登录了没
 
 | | |
 |---|---|
-| [命令](docs/commands.md) | ask、review、后台任务、transfer、quota、rules、mcp、check 的全部选项 |
+| [命令](docs/commands.md) | ask、review、后台任务、transfer、quota、rules、mcp、skills、check 的全部选项 |
 | [对话同步](docs/sync.md) | 导出、交接卡、钩子、记忆、摘要文件、⚠ 提示、后台常驻 |
 | [安装细节和卸载](docs/install.md) | `install.sh` 做的每一件事、英文界面、卸载 |
 | [配置、设计取舍、限制和测试](docs/reference.md) | `config.json`、环境变量、为什么这样设计、做不到的事、怎么跑测试 |

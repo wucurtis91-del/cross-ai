@@ -24,7 +24,10 @@ tool = {name, summary, summary_en, paths: [..], command: str | None, todos: [{te
     英文模式下 transfer 用）；paths：这次调用写入 / 修改的文件（只读的不算）；
     command：执行的命令行；todos：这次调用给出的完整待办清单，status 统一为 pending / in_progress / completed；
     todo_ops（可能没有）：Claude 桌面版对上一份清单的增量更新（见 plan_ops / apply_todo_ops），或者 {"finish": True}（没卡住的 wrap_up）；
-    shown：v0.1 的 Markdown 导出里有没有这一行（没有的只用来提取路径和待办，导出时不显示）。
+    shown：v0.1 的 Markdown 导出里有没有这一行（没有的只用来提取路径和待办，导出时不显示）；
+    skills（可能是空的）：这次调用用到的 skill [{name, path, via}]——via 是 tool（Claude 的 Skill 工具，path 为空）、
+    typed（用户输入的 /skill 命令，path 为空；也可能是别的自定义命令，交接卡只收找得到的）或 read（读了某个
+    …/<名字>/SKILL.md，三家都这样用 skill，path 是那个文件；交接卡只收在三家 skill 文件夹里的）。
 
 只读各家自己的本机记录，不联网。只用 Python 标准库（3.9+）。
 """
@@ -55,6 +58,11 @@ SLASH_CMD_RE = re.compile(r"^/[\w-]+\s+")
 REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
 PASTED_RE = re.compile(r"<pasted_content[^>]*>(.*?)</pasted_content[^>]*>", re.S)
 TOOL_PREFIX = "> 工具 "
+# 读 skill 说明的痕迹：路径里的 …/<名字>/SKILL.md（Codex、Antigravity 都是这样读 skill 的，Claude 有时也是）
+# 路径要从一个词的开头算起：网址、相对路径里的 …/SKILL.md 不算（那多半是在查别人的 skill，不是在用）
+SKILL_MD_RE = re.compile(r"(?<![\w.:/\\$~-])(?:~|\$HOME|[A-Za-z]:)?[\\/][^\s\"'`<>|;,(){}\[\]]*?[\\/]([A-Za-z0-9][\w.:-]{0,80})[\\/]SKILL(?:\.en)?\.md\b")
+VERSION_DIR_RE = re.compile(r"^v?\d+\.\d+")  # 插件根目录就是 skill 时，SKILL.md 在版本号文件夹里
+COMMAND_NAME_RE = re.compile(r"<command-name>\s*([A-Za-z0-9][\w.:-]{0,80})\s*</command-name>")  # 用户输入的 /skill（不带斜杠的才是 skill）
 SUMMARY_MAX = 160
 COMMAND_MAX = 4000
 
@@ -96,7 +104,26 @@ def _title(raw):
     return xc.redact(str(raw or "")).strip()
 
 
-def _tool(name, summary, paths=(), command=None, todos=None, shown=True):
+def skill_refs(*texts):
+    """文字（命令行、文件路径、工具参数）里读过的 SKILL.md -> [{name, path}]，按名字去重。"""
+    out = {}
+    for text in texts:
+        if not isinstance(text, str) or "SKILL" not in text:
+            continue
+        for m in SKILL_MD_RE.finditer(text):
+            path, name = m.group(0), m.group(1)
+            if path.startswith("$HOME"):
+                path = str(xc.home()) + path[5:]
+            elif path.startswith("~"):
+                path = str(xc.home()) + path[1:]
+            if VERSION_DIR_RE.match(name):  # …/<插件名>/<版本号>/SKILL.md：名字取上一级
+                parts = re.split(r"[\\/]", path)
+                name = parts[-3] if len(parts) >= 3 else name
+            out.setdefault(name, {"name": name, "path": path, "via": "read"})
+    return list(out.values())
+
+
+def _tool(name, summary, paths=(), command=None, todos=None, shown=True, skills=()):
     """summary 可以是 (中文, English) 两种写法；只给一句时，英文写法把开头的「名字：」换成「名字: 」。"""
     if isinstance(summary, tuple):
         summary, summary_en = summary
@@ -105,7 +132,8 @@ def _tool(name, summary, paths=(), command=None, todos=None, shown=True):
         summary_en = f"{name}: {summary[len(head):]}" if summary.startswith(head) else summary
     return {"name": str(name), "summary": xc.redact(summary), "summary_en": xc.redact(summary_en),
             "paths": [str(p) for p in paths if p],
-            "command": xc.redact(command)[:COMMAND_MAX] if command else None, "todos": todos, "shown": shown}
+            "command": xc.redact(command)[:COMMAND_MAX] if command else None, "todos": todos, "shown": shown,
+            "skills": [dict(s) for s in skills if s.get("name")]}
 
 
 def _turn(role, ts, text="", tools=None):
@@ -395,6 +423,11 @@ def _claude_tool(c):
     name = c.get("name")
     inp = c.get("input") if isinstance(c.get("input"), dict) else {}
     desc = _head(inp.get("description") or inp.get("file_path") or inp.get("query") or "")
+    if name == "Skill" and isinstance(inp.get("skill"), str) and inp["skill"].strip():
+        skills = [{"name": inp["skill"].strip().lstrip("/"), "path": "", "via": "tool"}]
+        desc = desc or _head(skills[0]["name"])
+    else:  # 直接读某个 skill 的说明（Read 或 cat）也算用了它
+        skills = skill_refs(inp.get("file_path"), inp.get("command") if name in CLAUDE_SHELL_TOOLS else None)
     key = CLAUDE_EDIT_TOOLS.get(name)
     paths = [inp.get(key)] if key and isinstance(inp.get(key), str) else []
     command = inp.get("command") if name in CLAUDE_SHELL_TOOLS and isinstance(inp.get("command"), str) else None
@@ -410,16 +443,23 @@ def _claude_tool(c):
         # 桌面版正常收尾：这一回合结束时界面上把清单打勾，清单本身不变（下一回合还能接着 advance）；
         # 卡住等用户回答（blocked）的收尾什么都不算
         ops = {"finish": True}
-    t = _tool(name, f"{name}：{desc}", paths, command, todos)
+    t = _tool(name, f"{name}：{desc}", paths, command, todos, skills=skills)
     if ops:
         t["todo_ops"] = ops
     return t
 
 
+def _typed_skills(text):
+    """用户在 Claude Code 里输入的 /skill：记录里是 <command-name>名字</command-name>（内置命令带斜杠，skill 不带）。
+    记成一个不显示、没有摘要的工具，只给交接卡认「用到的 skill」。"""
+    names = [n for n in COMMAND_NAME_RE.findall(text or "") if n]
+    return [_tool("Skill", "", shown=False, skills=[{"name": n, "path": "", "via": "typed"}]) for n in dict.fromkeys(names)]
+
+
 def _claude_segments(content, role):
     """一条消息的内容块 -> [(文字列表, 工具列表)]。工具调用之后又出现文字时另起一段，保持先后顺序。"""
     if isinstance(content, str):
-        return [([clean(content)], [])]
+        return [([clean(content)], _typed_skills(content) if role == "user" else [])]
     segs, texts, tools = [], [], []
     for c in content if isinstance(content, list) else []:
         if not isinstance(c, dict):
@@ -429,6 +469,8 @@ def _claude_segments(content, role):
                 segs.append((texts, tools))
                 texts, tools = [], []
             texts.append(clean(c.get("text") or ""))
+            if role == "user":
+                tools += _typed_skills(c.get("text"))
         elif c.get("type") == "tool_use" and role == "assistant":
             tools.append(_claude_tool(c))
     return segs + [(texts, tools)]
@@ -545,7 +587,8 @@ def _codex_item_tool(item):
     if t == "CommandExecution":
         cmd = item.get("command")
         last = cmd[-1] if isinstance(cmd, list) and cmd else cmd
-        return _tool("shell", "shell：" + _head(last), command=_shell_command(cmd))
+        command = _shell_command(cmd)
+        return _tool("shell", "shell：" + _head(last), command=command, skills=skill_refs(command))
     if t == "McpToolCall":
         name = f"{item.get('appName') or item.get('server') or 'mcp'}.{item.get('tool') or ''}"
         return _tool(name, name)
@@ -571,11 +614,17 @@ def _codex_call(p):
     t, name = p.get("type"), str(p.get("name") or "")
     if t == "local_shell_call":
         cmd = _shell_command((p.get("action") or {}).get("command") if isinstance(p.get("action"), dict) else None)
-        return _tool("shell", _one_line(f"shell：{cmd}", SUMMARY_MAX), command=cmd, shown=False) if cmd else None
+        return _tool("shell", _one_line(f"shell：{cmd}", SUMMARY_MAX), command=cmd, shown=False,
+                     skills=skill_refs(cmd)) if cmd else None
     if t == "custom_tool_call":
         if name == "apply_patch":
             paths = patch_paths(p.get("input"))
             return _tool("apply_patch", _paths_summary("apply_patch", paths), paths, shown=False) if paths else None
+        refs = skill_refs(p.get("input"))  # 新版 Codex 的 exec（一段脚本里调 exec_command 读 SKILL.md）
+        if refs:
+            names = ", ".join(r["name"] for r in refs)
+            return _tool(name or "exec", (f"{name or 'exec'}：读取 skill {names} 的说明", f"{name or 'exec'}: read the {names} skill"),
+                         shown=False, skills=refs)
         return None
     if t != "function_call":
         return None
@@ -590,7 +639,8 @@ def _codex_call(p):
         return _tool(name, _todo_summary(name, todos), todos=todos, shown=False) if todos is not None else None
     if name in ("shell", "container.exec", "exec_command", "shell_command", "local_shell"):
         cmd = _shell_command(args.get("command") or args.get("cmd"))
-        return _tool("shell", _one_line(f"shell：{cmd}", SUMMARY_MAX), command=cmd, shown=False) if cmd else None
+        return _tool("shell", _one_line(f"shell：{cmd}", SUMMARY_MAX), command=cmd, shown=False,
+                     skills=skill_refs(cmd)) if cmd else None
     if name == "apply_patch":
         paths = patch_paths(args.get("input") or args.get("patch"))
         return _tool(name, _paths_summary(name, paths), paths, shown=False) if paths else None
@@ -804,7 +854,8 @@ def _agy_tool(tc):
         command = a["Command"]
     if re.search(r"todo|step|plan|task", str(name), re.I):
         todos = todos_from(next((a[k] for k in AG_TODO_KEYS if isinstance(a.get(k), list)), None))
-    return _tool(name, f"{name}：" + _head(s), paths, command, todos)
+    skills = skill_refs(*[v for v in a.values() if isinstance(v, str)])
+    return _tool(name, f"{name}：" + _head(s), paths, command, todos, skills=skills)
 
 
 def workspace_path(uris):

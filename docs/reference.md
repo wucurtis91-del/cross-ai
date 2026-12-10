@@ -16,6 +16,7 @@
 | `agy_quota_group` | `"Gemini"` | 额度提醒看 Antigravity 哪组模型（组名包含它就算；`""` 或 `null` 表示全部） |
 | `statusline_chain`、`statusline_prev` | — | `statusline install` 自己写的：原来的状态栏命令和设置，`uninstall` 用来恢复 |
 | `mcp_ignore` | — | `mcp status` / `sync` 不管的服务器名（列表或逗号分隔） |
+| `skills_ignore` | — | `skills sync` 不管的 skill 名（字符串或列表，可以用 `*` 通配） |
 | `scheduled_title_prefixes` | — | 标题以这些开头的对话算自动任务（一个字符串或字符串列表） |
 | `memory_globs` | 见[对话同步](sync.md)的「记忆」 | `{"claude": [glob…], "codex": […], "agy": […]}`：支持 `~`、`$VAR`、`**`，`!` 开头的是排除（不带 `/` 的只比文件名）；写了哪家就盖过哪家的默认 |
 | `digest` | — | `{"claude": 路径, "agy": 路径}`：摘要文件写到哪（`install --digest` 会设默认值） |
@@ -23,7 +24,7 @@
 
 环境变量：`CROSS_AI_HOME`（数据目录，默认 `~/.cross-ai`）、`CROSS_AI_LANG`（`en` / `zh`）、`CODEX_HOME`（默认 `~/.codex`）、`CROSS_AI_CODEXBAR`（CodexBar 命令行装在别处时）、`CROSS_AI_DEPTH`（cross-ai 自己设给子进程，≥ 1 时不能再转调）。
 
-数据目录里还有：`calls.jsonl`（调用记录）、`jobs/`、`quota/`、`transfers/`（给 Antigravity 读的记录，最多留 20 份）、`sync/`（同步状态、交接卡数据、锁）、`rules.md`、`skill-en/`。
+数据目录里还有：`calls.jsonl`（调用记录）、`jobs/`、`quota/`、`transfers/`（给 Antigravity 读的记录，最多留 20 份）、`sync/`（同步状态、交接卡数据、锁）、`rules.md`、`skill-en/`、`backups/skills/`（`skills sync` 换下来的 skill）。
 
 ## 设计取舍
 
@@ -47,6 +48,7 @@
 - **合成的 Claude Code 会话在桌面版侧栏里看不到**，只能 `claude --resume` 打开。
 - **`--allow-cmd` 不是沙箱**：它只挡明显会改文件的开头（比如 `git log --output=文件` 照样能写）；真正的保护是各家自己的只读模式。
 - **钩子附的是摘要不是全文**；要看全文去 `chats/`。
+- **认「用到的 skill」靠记录里的痕迹**：Claude 的 Skill 工具和 `/skill` 命令、读过的 `…/<名字>/SKILL.md`。模型凭记忆照着做、没读文件的认不出来；项目里的 skill（`.claude/skills`、`.agents/skills`）不在 `skills status` / `sync` 的范围里。插件 skill 在三家叫法不同（Claude 是「插件:名字」），对不上号。
 - **英文模式下导出的 Markdown 仍是中文**（格式被测试钉住，包括 `[已隐去]`、`[粘贴内容]`、`[附件：…]` 这些标记；交接卡、钩子、摘要文件、`transfer` 里会换成英文），`references/vendors.md` 也只有中文。
 - **Windows 没测过**：后台任务和 `--daemon` 的写法是按文档写的。
 - 如果你另有脚本把 `CLAUDE.md` 抄给别家，`rules status` 会把抄过去的块报成「手改过」：二者选一个用。
@@ -61,4 +63,4 @@ python3 -m unittest discover -s tests -v
 - `tests/golden/` 是 v0.1 对同一批假记录导出的 Markdown，改解析逻辑时用它保证导出一个字节都不变（确实要改导出格式时用 `python3 tests/sync_fixtures.py regen` 重新生成）。
 - `tests/test_lang.py` 在英文模式下跑主要命令，检查标准输出、标准错误、发给对方的提示、钩子文字、摘要文件里没有中文。
 
-代码结构：`skills/cross-ai/scripts/cross_ai.py` 是命令入口（ask / review / 后台任务 / check）；`xai_common.py` 放共用的小工具（路径、配置、中英文、隐去密钥、文件锁、后台进程）；`xai_transcripts.py` 是三家本机对话记录唯一的解析器，`xai_cards.py` 从它的结果里摘交接卡；扩展模块 `xai_transfer.py`、`xai_quota.py`、`xai_rules.py`、`xai_mcp.py` 被自动加载，各自用 `register(sub)` 加子命令；`sync/ai_sync.py` 是同步和钩子。
+代码结构：`skills/cross-ai/scripts/cross_ai.py` 是命令入口（ask / review / 后台任务 / check）；`xai_common.py` 放共用的小工具（路径、配置、中英文、隐去密钥、文件锁、后台进程）；`xai_transcripts.py` 是三家本机对话记录唯一的解析器，`xai_cards.py` 从它的结果里摘交接卡；扩展模块 `xai_transfer.py`、`xai_quota.py`、`xai_rules.py`、`xai_mcp.py`、`xai_skills.py` 被自动加载，各自用 `register(sub)` 加子命令；`sync/ai_sync.py` 是同步和钩子。
