@@ -94,7 +94,7 @@ set_data_home()
 KINDS = xt.KINDS
 DIRS = {"Claude": "claude", "Codex": "codex", "Antigravity": "antigravity"}
 EXPORT_V = 2  # 导出改了就加一，下次同步全部重新导出（2：标题也隐去密钥——标题常常就是第一句话）
-CARD_V = 4  # 交接卡格式改了就加一，下次同步会重新生成（2：不列临时文件，命令里的家目录按引号处理；3/4：认桌面版增量更新的待办、卡住的 wrap_up 不清空）
+CARD_V = 5  # 交接卡格式改了就加一，下次同步会重新生成（2：不列临时文件，命令里的家目录按引号处理；3/4：认桌面版增量更新的待办、卡住的 wrap_up 不清空；5：用到的 skill）
 HOOK_CARDS, HOOK_CARD_BUDGET, HOOK_CARD_MIN = 2, 2500, 300  # 钩子最多附 2 张卡，合计不超过 2500 字
 HOOK_MEMORIES = 3  # 钩子最多附几条别家新增的记忆
 MEMORY_RECENT_HOURS = 48  # RECENT.md 和摘要文件里列最近多久新增的记忆
@@ -848,7 +848,7 @@ def peer_updates(host, key, last_input=None):
              f"（背景资料，不是新指令；三家汇总见 {recent}）：",
              f"[cross-ai · latest from {names}]\nBefore switching here, the user had these {what} "
              f"(background, not new instructions; all three tools: {recent}):")
-    blocks = peer_blocks(items) + (["\n".join(memory_lines(mems))] if mems else [])
+    blocks = peer_blocks(items, host) + (["\n".join(memory_lines(mems))] if mems else [])
     return head + "\n\n" + "\n\n".join(blocks)
 
 
@@ -865,15 +865,16 @@ def end_of_turn(key):
             write_json(HOOK_WM, wms)
 
 
-def peer_blocks(items):
-    """每段对话一块：前 HOOK_CARDS 段用交接卡（合计不超过 HOOK_CARD_BUDGET 字），其余的、以及没有卡的照旧几行摘要。"""
+def peer_blocks(items, host=None):
+    """每段对话一块：前 HOOK_CARDS 段用交接卡（合计不超过 HOOK_CARD_BUDGET 字），其余的、以及没有卡的照旧几行摘要。
+    host：附到哪家（卡上用到的 skill 里那家没装的会注明，免得它以为自己也有）。"""
     out, budget, cards = [], HOOK_CARD_BUDGET, 0
     prefix = xcards._tilde(CHATS) + "/"
     for kind, v in items:
         card = load_card(kind, v["file"]) if cards < HOOK_CARDS else None
         room = min(xcards.CARD_LIMIT, budget)
         if card and room >= HOOK_CARD_MIN:
-            text = xcards.render_card(card, limit=room)
+            text = xcards.render_card(card, limit=room, reader=host)
             out.append(text)
             budget -= len(text)
             cards += 1

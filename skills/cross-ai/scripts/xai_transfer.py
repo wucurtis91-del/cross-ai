@@ -12,6 +12,9 @@
 - Claude Code / Codex → Antigravity：Antigravity 没有导入接口。用一次 agy --print 开个新对话，让它读完存好的记录、
   只回 OK，之后用 agy --conversation <ID> 接着聊。这一步花 Antigravity 额度，要加 --confirm-cost。
 
+三家的 skill 文件夹大多是分开的：这段对话用到的 skill 里，目标那家没装或内容不同的，交接卡里会注明（给出 SKILL.md 的位置），
+转完也告诉用户，并给出 cross-ai skills sync 的命令（Claude Code → Codex 是原样导入，没有交接卡，只靠这条提示）。
+
 不调用任何模型，除了用户加了 --confirm-cost 的那一次 agy --print。只用 Python 标准库（3.9+）。
 """
 import contextlib
@@ -31,6 +34,7 @@ from pathlib import Path
 
 import xai_cards as xcards
 import xai_common as xc
+import xai_skills as xs
 import xai_transcripts as xt
 from xai_common import MARK, T, die, note
 
@@ -264,11 +268,11 @@ def transfer_note(session, tools_dropped=0, turns_dropped=0):
 
 # ---------------------------------------------------------------- 交接摘要
 
-def handoff_card(session):
-    """交接卡：和 sync 写进 chats/cards/、钩子附上的是同一份（xai_cards）。
-    万一出错不挡住转交，只留一行出处。"""
+def handoff_card(session, target=None):
+    """交接卡：和 sync 写进 chats/cards/、钩子附上的是同一份（xai_cards）；给了 target（转到哪家），
+    卡上用到的 skill 里那家没装或内容不同的会注明。万一出错不挡住转交，只留一行出处。"""
     try:
-        text = xcards.render_card(xcards.build_card(session)).strip()
+        text = xcards.render_card(xcards.build_card(session), reader=target, compare=True).strip()
         if text:
             return text
     except Exception as e:
@@ -397,10 +401,11 @@ def write_atomic(path, text):
             tmp.unlink()
 
 
-def synthesize(session, cwd, version=None):
-    """-> (sid, jsonl 文本, 统计)。不写文件。大小按估算裁剪；估少了就按超出的量收紧再算一遍。"""
+def synthesize(session, cwd, version=None, target=None):
+    """-> (sid, jsonl 文本, 统计)。不写文件。大小按估算裁剪；估少了就按超出的量收紧再算一遍。
+    target：转到哪家（交接卡里注明那家缺的 skill）。"""
     sid = str(uuid.uuid4())
-    card = card_message(session, handoff_card(session))
+    card = card_message(session, handoff_card(session, target))
     title = xc.redact(session.get("title")).strip()
     title = T(f"{_cut(title, 60)}（转自 {session['kind']}）", f"{_cut(title, 60)} (from {session['kind']})") if title else ""
     real = os.path.realpath(cwd)  # Claude Code 用的是 getcwd() 给的真实路径
@@ -552,6 +557,16 @@ def _summary_line(session):
              f"{session['kind']} session {session['id']} \"{title}\", {len(session['turns'])} turns ({users} from the user)")
 
 
+def skill_notes(session, to):
+    """这段对话用到的 skill 里，目标那家没装或内容不同的：给用户看的几行（没有就是 []）。出错不挡转交。"""
+    try:
+        used = [s for s in xcards.build_card(session).get("skills") or [] if s.get("name")]
+        return xs.handoff_lines(used, to)
+    except Exception as e:  # 只是提示，不能因为它让转交失败
+        note(T(f"没查成用到的 skill：{e!r}", f"Could not check the skills used: {e!r}"))
+        return []
+
+
 def _after_note(src):
     return T(f"转过去的是到现在为止的记录；之后在 {APPS[src]} 这边再聊的不会自动跟过去。",
              f"This copies the conversation so far; anything said later in {APPS[src]} will not follow.")
@@ -627,7 +642,7 @@ def to_codex(src, listing, session, cwd, args):
                 tid = codex_import(f, cwd)
         source = str(path)
     else:  # Antigravity：先合成 Claude Code 格式，再走官方导入
-        sid, text, stats = synthesize(session, cwd)
+        sid, text, stats = synthesize(session, cwd, target="codex")
         if args.dry_run:
             print(T(f"（试运行）会把 {_summary_line(session)} 合成为 Claude Code 格式的记录（{stats['turns']} 段，约 "
                     f"{len(text.encode()) // 1024} KB），再导入 Codex，工作目录 {cwd}。",
@@ -650,13 +665,13 @@ def to_codex(src, listing, session, cwd, args):
 def to_claude(src, listing, session, cwd, args):
     proj = claude_project_dir(cwd)
     if args.dry_run:
-        _, text, stats = synthesize(session, cwd)
+        _, text, stats = synthesize(session, cwd, target="claude")
         print(T(f"（试运行）会把 {_summary_line(session)} 写成新的 Claude Code 会话：\n  {proj}/<新 ID>.jsonl"
                 f"（{stats['turns']} 段，约 {len(text.encode()) // 1024} KB）\n之后：cd {xc.shell_path(cwd)} && claude --resume <新 ID>",
                 f"(dry run) Would write {_summary_line(session)} as a new Claude Code session:\n  {proj}/<new ID>.jsonl"
                 f" ({stats['turns']} turns, ~{len(text.encode()) // 1024} KB)\nThen: cd {xc.shell_path(cwd)} && claude --resume <new ID>"))
         return
-    sid, text, stats = synthesize(session, cwd, claude_version())
+    sid, text, stats = synthesize(session, cwd, claude_version(), target="claude")
     path = proj / f"{sid}.jsonl"
     write_atomic(path, text)
     xc.log_event({"ts": xc.now_iso(), "kind": "transfer", "from": src, "to": "claude", "source": session["path"], "session": sid})
@@ -704,7 +719,7 @@ def _prune_seeds(root):
 
 def to_agy(src, listing, session, cwd, args):
     md, _, _ = transcript_markdown(session)
-    card = handoff_card(session)
+    card = handoff_card(session, "agy")
     chars = len(md) + len(card)
     tokens = estimate_tokens(md + card)
     cost = T(f"约 {chars:,} 字，估计 {tokens:,} tokens，加上 Antigravity 启动约 {AGY_BASE_TOKENS:,}，合计约 {tokens + AGY_BASE_TOKENS:,} tokens",
@@ -791,6 +806,9 @@ def cmd_transfer(args):
         die(T(f"{_summary_line(session)} 里没有用户说的话，不转。", f"{_summary_line(session)} has no user messages; nothing to transfer."))
     cwd = target_cwd(args.cwd, session)
     ROUTES[(src, to)](src, listing, session, cwd, args)
+    lines = skill_notes(session, to)
+    if lines:
+        print("\n⚠ " + "\n  ".join(lines))
 
 
 def register(sub):

@@ -1,6 +1,6 @@
 ---
 name: cross-ai
-description: 在 Claude Code、Codex、Antigravity 之间互相调用和交接：用各家官方命令行把问题、代码审查或整块活交给另一家（可以几家同时问、放后台跑、接着追问），把一段对话整段转到另外任何一家接着聊（三家之间任意方向），看三家剩余额度，把一份共用规则和 MCP 服务器同步到三家；装了同步的话，还能查用户刚在另外两家聊了什么、做到哪了（每段对话的交接卡、三家最新的汇总 HANDOFF.md、各家新记下的记忆）。用户说「问问 Codex / Gemini / Claude」「让另一家看看 / 复核 / review 一下」「要个第二意见」「三家一起看」「交给 Codex 做」「转到 Codex / Claude / Antigravity 接着聊」「我刚在 Antigravity 里说的那个」「那边做到哪了」「哪家额度还多」「Claude 额度快用完了，换一家」「三家用同一份规则」「把 MCP 配到另外两家」时使用。只走官方客户端和各自的登录，不转发登录令牌，不轮换账号。
+description: 在 Claude Code、Codex、Antigravity 之间互相调用和交接：用各家官方命令行把问题、代码审查或整块活交给另一家（可以几家同时问、放后台跑、接着追问），把一段对话整段转到另外任何一家接着聊（三家之间任意方向），看三家剩余额度，把一份共用规则和 MCP 服务器同步到三家，对照、补齐三家的个人 skill（不要求三家共用一个 skill 文件夹；交接时把对方没有的 skill 说明一起附过去）；装了同步的话，还能查用户刚在另外两家聊了什么、做到哪了（每段对话的交接卡、三家最新的汇总 HANDOFF.md、各家新记下的记忆）。用户说「问问 Codex / Gemini / Claude」「让另一家看看 / 复核 / review 一下」「要个第二意见」「三家一起看」「交给 Codex 做」「转到 Codex / Claude / Antigravity 接着聊」「我刚在 Antigravity 里说的那个」「那边做到哪了」「哪家额度还多」「Claude 额度快用完了，换一家」「三家用同一份规则」「把 MCP 配到另外两家」「Codex 有没有这个 skill」「把这个 skill 装到另外两家」「三家的 skill 不一样」时使用。只走官方客户端和各自的登录，不转发登录令牌，不轮换账号。
 ---
 
 # cross-ai：三家互相调用、交接
@@ -50,10 +50,13 @@ cross-ai statusline install                        # 让 Claude Code 的状态�
 cross-ai rules status                              # 三家全局说明里的共用规则同步了没
 cross-ai mcp status                                # 三家各配了哪些 MCP 服务器
 cross-ai mcp sync                                  # 缺的服务器要跑哪些官方命令（只打印；--apply 才执行）
+cross-ai ask --to codex --skill daily-practice "照这个 skill 出题"   # 把 skill 的说明附过去（对方不一定装了）
+cross-ai skills status                             # 每个 skill 在三家有没有、内容一不一样
+cross-ai skills sync                               # 缺的 skill 怎么补（只打印；--apply 才执行）
 cross-ai check                                     # 三家装了没、登录了没
 ```
 
-`ask` 常用选项：`--cwd DIR`（对方的工作目录）、`--file PATH`（贴原文，可重复）、`--context PATH`（交接说明）、`--write`（允许改文件，只能交给一家）、`--model`（不写就用配置项 `default_models` 给这家配的）、`--effort low|medium|high`、`--timeout 秒`（默认 900）、`--out PATH`。
+`ask` 常用选项：`--cwd DIR`（对方的工作目录）、`--file PATH`（贴原文，可重复）、`--context PATH`（交接说明）、`--skill 名字`（附上一个 skill 的说明，见下面「对方不一定有你的 skill」）、`--write`（允许改文件，只能交给一家）、`--model`（不写就用配置项 `default_models` 给这家配的）、`--effort low|medium|high`、`--timeout 秒`（默认 900）、`--out PATH`。
 
 `--allow-cmd "git log"`（`ask` 和 `review` 都能用，可重复）：让对方运行以这段开头的命令（按词比开头，`git log` 也放行 `git log --oneline`）。Antigravity 和 Claude 默认在这里一条终端命令都跑不了，要它们自己跑测试、查 git 历史时才加；Codex 的只读沙箱本来就能跑只读命令，对它不起作用。只读时拒绝能改文件或跑任意代码的开头（`rm`、`mv`、`sed`、`find`、`git push`/`commit`/`checkout`、`python` 等解释器、`curl`/`tar` 这类写文件的、`npm install` 这类装包的、含 `>` `;` `|` `&` 的）。
 
@@ -112,6 +115,17 @@ Claude Code 里也可以直接用 Bash 的后台运行；Codex 和 Antigravity �
 - `cross-ai mcp`：`status` 列出服务器 × 三家的对照表；`sync` 默认只打印要跑的官方命令（`claude mcp add-json -s user`、`codex mcp add`、`agy mcp add`），加 `--apply` 才执行。已有的同名服务器不动；带明文环境变量或 header 的默认跳过（`--include-env` 才同步，值始终打码）；各家自带的和配置项 `mcp_ignore` 里的不管。
 - 这两个命令都会改用户的配置：先用 `status` / `--dry-run` 给用户看，**用户同意了再 apply**。
 
+## 对方不一定有你的 skill
+
+大多数人三家的 skill 是分开放的（Claude `~/.claude/skills`、Codex `$CODEX_HOME/skills`、Antigravity `~/.gemini/config/skills`），没有合成一个文件夹。所以**别以为对方也装了你在用的 skill，或者装的是同一版**；而且被调用时 Claude 和 Antigravity 不加载 skill 列表，装了也看不到。
+
+- `ask` / `review` 的活要照某个 skill 做：加 `--skill 名字`（可重复）。脚本把它的 SKILL.md 原文附过去，只读时把它所在的文件夹也给对方读。问题里写了 `/名字`、`$名字`、「名字 skill」的会自动附上（`--no-auto-skill` 关掉），只是提到这个词不算。标准错误里会说对方各家有没有这个 skill。
+- `transfer` 转完会提示：这段对话用到的 skill 里，目标那家没装或版本不同的（交接卡里也注明了，附 SKILL.md 的位置）。把提示转告用户；用户想让那边以后也能用，先跑 `cross-ai skills sync --only 名字 --to 那家` 给用户看，**用户同意了再加 `--apply`**。
+- 你读到的交接卡、钩子附的背景里写着「用到的 skill：X（你这边没装，说明在 …）」：要接着用 X，先读那个 SKILL.md，不要装作自己有。
+- `cross-ai skills status`：每个 skill 在三家有没有、内容一不一样（「共用」= 本来就是同一个文件夹，「副本」= cross-ai 复制过去的）。
+- `cross-ai skills sync`：默认只打印要做什么，`--apply` 才动手。缺的复制一份并记下来源（原件改了，下次 sync 更新副本；副本被手改过不覆盖）；用户已经靠链接共用的，照样建链接指过去（`--link` / `--copy` 可以指定）。几家各有一份、内容不同时不动，要 `--from 哪家 --force` 才统一（被换下的先备份）。这会改用户的 skill 文件夹：**先给用户看预演，同意了再 `--apply`**。
+- 插件带的、各家自带的 skill 不同步；cross-ai 自己用 `install.sh` 装。SKILL.md 里用到某个 MCP 工具（`mcp__…`）的，对方没配那个服务器照样做不了，sync 会提醒（`cross-ai mcp status` 看）。
+
 ## 交接（handoff）：怎么少丢信息
 
 跨家调用一定会丢东西：你的思考过程、工具调用细节都带不过去，对方只看得到你写给它的文字和它自己读到的文件。所以：
@@ -126,7 +140,7 @@ Claude Code 里也可以直接用 Bash 的后台运行；Codex 和 Antigravity �
    # 限制（只读还是能改哪些文件、不要做什么）
    ```
 
-2. 原始材料给路径或用 `--file` 贴原文，不要用你自己的话复述。
+2. 原始材料给路径或用 `--file` 贴原文，不要用你自己的话复述。要对方照某个 skill 做，加 `--skill`，不要只写 skill 的名字。
 3. 不要贴整段聊天记录：贵、慢，还会把你的偏见带过去。
 
 ## 拿回结果之后

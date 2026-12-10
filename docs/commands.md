@@ -27,6 +27,7 @@ cross-ai ask --to agy --allow-cmd "git log" --allow-cmd pytest "这个测试为�
 | `--keep` / `--resume ID` | 保留对方的会话（标准错误里给出会话 ID）/ 接着问（只发新的一句；`--resume` 只能交给一家） |
 | `--model`、`--effort` | 对方的模型和思考强度；不写模型就用配置项 `default_models` 给这家配的，再没有就用对方默认 |
 | `--allow-cmd PREFIX` | 允许对方运行以这段开头的命令（可重复；也可以写在配置项 `allow_commands` 里），见下 |
+| `--skill NAME` | 这件事要照某个 skill 做：把它的 SKILL.md 原文附给对方（可重复，逗号分隔也行），只读时把它的文件夹也给对方读。问题里写了 `/名字`、`$名字`、「名字 skill」的自动附上，`--no-auto-skill` 关掉。见下面 [skills](#skills三家的个人-skill) |
 | `--timeout 秒` | 每家最长等多久（默认 900） |
 | `--background` | 放后台，马上返回任务编号 |
 | `--out PATH` | 回答另存一份 |
@@ -93,6 +94,7 @@ cross-ai transfer --to agy --dry-run            # 只说会做什么、花多少
 - 合成的会话：user / assistant 严格交替；第一句前有 `[cross-ai] 从 X 转来的对话（日期，原会话 …）`，最后一条是交接卡。工具调用压成一行 `[工具] …` 摘要（每条不超过 200 字），不伪造工具调用。整段超过约 400 KB 时先删最早的工具摘要，再删最早的几轮，开头那行写明删了多少。助手消息的模型写 `<synthetic>`（Claude Code 自己的「不是模型生成」标记）。
 - 转到 Antigravity 要花 Antigravity 的额度：英文字符 ÷ 4 + 其他字符 × 0.8，再加启动约 3 万 token。不加 `--confirm-cost` 只打印估算，退出码 2；配置项 `agy_seed_model`（没有就用 `default_models`）指定这一次用的模型。其他方向不调模型。
 - 转过去的是到当时为止的记录，之后再聊的不会跟过去。被 cross-ai 调起的一方不能转交。
+- 这段对话用到的 skill（Claude 的 Skill 工具和 `/skill` 命令，三家读过的 `…/<名字>/SKILL.md`）里，目标那家没装或内容不同的：合成的会话和给 Antigravity 的交接卡里注明（附 SKILL.md 的位置），转完也打印出来，并给出 `cross-ai skills sync --only … --to …`。Claude Code → Codex 是原样导入、没有交接卡，只有这条提示。
 
 ## quota 和 statusline：三家剩多少额度
 
@@ -141,6 +143,33 @@ cross-ai mcp sync --apply             # 真的执行；--only NAME… / --to cla
 - 写只用官方命令：`claude mcp add-json -s user`、`codex mcp add`、`agy mcp add`。
 - 某家已有同名的就不动（配置不一样只提示）。带明文环境变量 / header 值（或网址带查询参数）的默认跳过，`--include-env` 才同步；打印命令时这些值一律换成 `***`。各家自带的（Codex 插件、桌面版自带的）和配置项 `mcp_ignore` 里的不管。官方命令表达不了的（设了 `cwd`、`headersHelper`、Antigravity 的 `variables`、Codex 的自定义 header、只有 Claude 支持的 SSE 等）跳过并说明原因。
 
+## skills：三家的个人 skill
+
+大多数人三家的 skill 是分开放的，没有合成一个文件夹；cross-ai 不要求你合。
+
+```bash
+cross-ai skills status                     # 只列三家对不上的；--all 全列，--json 给程序看
+cross-ai skills sync                       # 缺的怎么补，只打印
+cross-ai skills sync --apply               # 真的补；--only a,b / --to codex,agy 缩小范围
+cross-ai skills sync --from claude --force --only foo --apply   # 几家内容不同时，以 Claude 的为准
+```
+
+| | 个人 skill 文件夹（cross-ai 只看、只往这里放） | 不管的 |
+|---|---|---|
+| Claude Code | `~/.claude/skills/<名字>/SKILL.md` | 插件带的 |
+| Codex | `$CODEX_HOME/skills/<名字>/SKILL.md` | `.system/`（Codex 自带）、插件带的 |
+| Antigravity | `~/.gemini/config/skills/<名字>/SKILL.md` | `~/.gemini/antigravity/builtin/skills`、插件带的 |
+
+- `status` 每格：`✓` 有、内容一样；`≠A` / `≠B` 同名但内容不同（字母一样的内容一样）；`—` 没有；`共用` 和另一家是同一个文件夹（链接）；`副本` / `旧副本` / `改过的副本` 是 cross-ai 复制过去的（原件改了 / 副本被手改了）。内容按文件夹里每个文件的路径和内容算哈希，不算 `__pycache__`、`.git`、`.DS_Store`。
+- `sync` 的规则：
+  - 缺的复制一份，副本里放一个 `.cross-ai-skill.json` 记下从哪复制、当时的哈希。原件之后改了，下次 `sync` 更新副本；副本被手改过就不覆盖（`--force` 才覆盖，原来的先备份）。
+  - 你已经靠链接共用这个 skill（原件本身是链接，或者另一家链到了它）：照样建链接指过去。`--link` 一律建链接，`--copy` 一律复制。
+  - 几家各有一份、内容不同：哪家都不动，说明情况；`--from 哪家 --force` 才以那家为准覆盖别家的（原来的先移到 `~/.cross-ai/backups/skills/<家>/`，每家每个 skill 留最近 5 份）。只给 `--from` 不加 `--force` 时，只补缺的。
+  - 跳过：SKILL.md 开头的 frontmatter 缺 `name` 或 `description` 的（Codex 和 Antigravity 会丢掉它）、超过 50 MB 或 3000 个文件的（可以 `--link`）、`cross-ai` 自己（用 `install.sh`）、配置项 `skills_ignore` 里的。这几项除了 `cross-ai` 和 `skills_ignore`，`--force` 都能硬做。
+  - SKILL.md 里用到 MCP 工具（`mcp__<服务器>__…`）的，提醒对方没配那个服务器就做不了那几步（`cross-ai mcp status`）。
+  - 新装的 skill 一般要开一段新对话才会出现（Antigravity 也可以 `/skills reload`）。
+- 交接时（不用先同步）：`ask` / `review` 用 `--skill` 把说明附过去，`transfer` 和交接卡注明对方没有的 skill，见上面。同步钩子附到某一家的交接卡里，也会注明这家没装的 skill。
+
 ## check
 
-`cross-ai check`：三家的版本、登录状态（`codex login status`、`claude auth status`、Antigravity 看 `agy usage` 读不读得出来；都不花额度），git 和 CodexBar 装了没，数据目录在哪。不打印邮箱。
+`cross-ai check`：三家的版本、登录状态（`codex login status`、`claude auth status`、Antigravity 看 `agy usage` 读不读得出来；都不花额度），git 和 CodexBar 装了没，三家的个人 skill 有多少对不上，数据目录在哪。不打印邮箱。

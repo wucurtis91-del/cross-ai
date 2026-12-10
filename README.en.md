@@ -24,6 +24,7 @@ Version 0.2.1 · [Changelog](CHANGELOG.md) · [中文 README](README.md)
 - `quota` + `statusline`: how much is left in every quota window of all three, when it resets, and which has the most headroom (no quota spent).
 - `rules`: sync one master rules file into all three apps' global instructions.
 - `mcp`: a table of which MCP servers each app has, and the official commands to fill the gaps.
+- `skills`: the three apps do not need one shared skill folder: see which app has each skill and whether the contents match, and copy or link the missing ones; when handing work over (`ask --skill`, `transfer`, handoff cards), the instructions of skills the other app lacks go along.
 - `check`: are the three installed and logged in.
 
 **Conversation sync** (optional, `sync/ai_sync.py`)
@@ -71,7 +72,7 @@ Every command and option: [docs/commands.en.md](docs/commands.en.md).
 | Several reviewers at once + comparison | ✓ | Some | — |
 | Conversation sync, background attached when switching | ✓ | — | — |
 | Move a whole conversation to another app | ✓ (Claude Code → Codex through the official API; other directions synthesized) | Only Codex's official plugin (Claude Code → Codex) | — |
-| Quota of all three, shared rules, MCP comparison | ✓ | — | — |
+| Quota of all three, shared rules, MCP and skill comparison | ✓ | — | — |
 | Login | Each official client's own login | Same | Extracts and forwards OAuth tokens, against several vendors' terms, risks account bans |
 
 ## Principles
@@ -88,7 +89,7 @@ All design choices and what it cannot do: [docs/reference.en.md](docs/reference.
 
 | | |
 |---|---|
-| [Commands](docs/commands.en.md) | every option of ask, review, background jobs, transfer, quota, rules, mcp, check |
+| [Commands](docs/commands.en.md) | every option of ask, review, background jobs, transfer, quota, rules, mcp, skills, check |
 | [Conversation sync](docs/sync.en.md) | exports, handoff cards, hooks, memories, digest files, ⚠ notices, background service |
 | [Install details and uninstall](docs/install.en.md) | everything `install.sh` does, English mode, uninstalling |
 | [Configuration, design choices, limits and tests](docs/reference.en.md) | `config.json`, environment variables, why it works this way, what it cannot do, running the tests |

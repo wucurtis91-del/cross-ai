@@ -16,6 +16,7 @@ Everything is optional. A missing or broken file counts as empty.
 | `agy_quota_group` | `"Gemini"` | Which Antigravity model group the quota note watches (matched by substring; `""` or `null` means all) |
 | `statusline_chain`, `statusline_prev` | — | Written by `statusline install`: your previous status line command and setting, used by `uninstall` |
 | `mcp_ignore` | — | Server names `mcp status` / `sync` ignore (list or comma-separated) |
+| `skills_ignore` | — | Skill names `skills sync` ignores (string or list; `*` wildcards allowed) |
 | `scheduled_title_prefixes` | — | Conversations whose title starts with one of these count as automated (a string or a list of strings) |
 | `memory_globs` | see Memories in [Conversation sync](sync.en.md) | `{"claude": [glob…], "codex": […], "agy": […]}`: supports `~`, `$VAR`, `**`; entries starting with `!` exclude (without `/`, matched against the file name); an app you list replaces that app's default |
 | `digest` | — | `{"claude": path, "agy": path}`: where digest files go (`install --digest` sets defaults) |
@@ -23,7 +24,7 @@ Everything is optional. A missing or broken file counts as empty.
 
 Environment variables: `CROSS_AI_HOME` (data directory, default `~/.cross-ai`), `CROSS_AI_LANG` (`en` / `zh`), `CODEX_HOME` (default `~/.codex`), `CROSS_AI_CODEXBAR` (if the CodexBar CLI lives elsewhere), `CROSS_AI_DEPTH` (set by cross-ai for child processes; ≥ 1 means no further calls).
 
-The data directory also holds `calls.jsonl` (call log), `jobs/`, `quota/`, `transfers/` (transcripts for Antigravity to read; the latest 20 are kept), `sync/` (sync state, card data, locks), `rules.md` and `skill-en/`.
+The data directory also holds `calls.jsonl` (call log), `jobs/`, `quota/`, `transfers/` (transcripts for Antigravity to read; the latest 20 are kept), `sync/` (sync state, card data, locks), `rules.md`, `skill-en/` and `backups/skills/` (skills replaced by `skills sync`).
 
 ## Design choices
 
@@ -47,6 +48,7 @@ The data directory also holds `calls.jsonl` (call log), `jobs/`, `quota/`, `tran
 - **Synthesized Claude Code sessions do not show up in the desktop app's sidebar**; open them with `claude --resume`.
 - **`--allow-cmd` is not a sandbox**: it only blocks prefixes that obviously change files (`git log --output=FILE` can still write, for example); the real protection is each app's own read-only mode.
 - **Hooks attach summaries, not full transcripts**; the full text is in `chats/`.
+- **"Skills used" comes from traces in the transcript**: Claude's Skill tool and `/skill` commands, and any `…/<name>/SKILL.md` that was read. A model following a skill from memory without reading it is not detected; project skills (`.claude/skills`, `.agents/skills`) are outside `skills status` / `sync`. Plugin skills are named differently in each app (Claude says "plugin:name"), so they are not matched up.
 - **In English mode the exported Markdown is still Chinese** (its format is pinned by tests, including the markers `[已隐去]`, `[粘贴内容]` and `[附件：…]`; cards, hooks, digests and `transfer` switch them to English), and `references/vendors.md` exists only in Chinese.
 - **Windows is untested**: the background job and `--daemon` code follow the documentation only.
 - If you also have a script that copies `CLAUDE.md` to the other apps, `rules status` reports the copied block as "edited by hand": use one or the other.
@@ -61,4 +63,4 @@ python3 -m unittest discover -s tests -v
 - `tests/golden/` holds the Markdown v0.1 exported from the same fake transcripts; it guarantees parser changes keep exports byte-identical (regenerate with `python3 tests/sync_fixtures.py regen` only when you mean to change the export format).
 - `tests/test_lang.py` runs the main commands in English mode and checks there is no Chinese in standard output, standard error, prompts sent to the other apps, hook text or digest files.
 
-Code layout: `skills/cross-ai/scripts/cross_ai.py` is the command entry point (ask / review / background jobs / check); `xai_common.py` holds shared helpers (paths, config, zh/en text, secret redaction, file locks, background processes); `xai_transcripts.py` is the single parser for all three apps' local transcripts, and `xai_cards.py` extracts handoff cards from its output; the extension modules `xai_transfer.py`, `xai_quota.py`, `xai_rules.py` and `xai_mcp.py` are loaded automatically and add their subcommands through `register(sub)`; `sync/ai_sync.py` is sync and hooks.
+Code layout: `skills/cross-ai/scripts/cross_ai.py` is the command entry point (ask / review / background jobs / check); `xai_common.py` holds shared helpers (paths, config, zh/en text, secret redaction, file locks, background processes); `xai_transcripts.py` is the single parser for all three apps' local transcripts, and `xai_cards.py` extracts handoff cards from its output; the extension modules `xai_transfer.py`, `xai_quota.py`, `xai_rules.py`, `xai_mcp.py` and `xai_skills.py` are loaded automatically and add their subcommands through `register(sub)`; `sync/ai_sync.py` is sync and hooks.
