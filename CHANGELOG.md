@@ -2,6 +2,10 @@
 
 ## 未发布 / Unreleased
 
+## 0.2.1 (2026-12-10)
+
+- 持续集成：GitHub Actions 在 Ubuntu 和 macOS、Python 3.9 和 3.13 上跑全部测试（推送到 main、打标签、拉取请求时）。
+- Continuous integration: GitHub Actions runs the full test suite on Ubuntu and macOS with Python 3.9 and 3.13 (on pushes to main, tags and pull requests).
 - 交接卡的「没做完的待办」跟得上 Claude 桌面版的增量计划更新（`advance`、`done` / `start`），不再停在第一次发的清单上：正常收尾（`wrap_up`）后卡片不列待办，卡住等回答（`blocked`）时照旧列，下一回合接着推进时在原清单上继续；卡片格式版本更新，旧卡片下次同步时重新生成。
 - Handoff cards now follow the Claude desktop app's incremental plan updates (`advance`, `done` / `start`) instead of freezing on the first list: a normal `wrap_up` hides open to-dos on the card, a `blocked` `wrap_up` waiting on your reply still lists them, and a follow-up turn's updates continue on the original list; card format version bumped so old cards are rebuilt on the next sync.
 - 同步：读不了的旧记录（比如后台找不到 `zstd` 的 Codex `.jsonl.zst`）在卡片格式升级后不再每一轮都重试、刷屏，照旧一小时试一次；同一种错误一轮只记一行。`install --daemon` 把安装时的 `PATH` 写进 LaunchAgent / systemd 单元（已经装了后台常驻的用户，重跑一次 `install --daemon` 才会带上 `PATH`，Linux 上还要重载并重启服务）；找 `zstd` 也会看 `~/.local/bin`。
