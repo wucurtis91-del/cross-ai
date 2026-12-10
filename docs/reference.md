@@ -1,0 +1,64 @@
+# 配置、设计取舍、限制和测试
+
+[← README](../README.md) · [English](reference.en.md)
+
+## 配置：`~/.cross-ai/config.json`
+
+全部可选。文件不在或坏了就当是空的。
+
+| 键 | 默认 | 作用 |
+|---|---|---|
+| `lang` | `"zh"` | 界面语言：`"en"` 是英文（环境变量 `CROSS_AI_LANG` 优先）。英文模式下发给对方的提示也是英文 |
+| `default_models` | — | `{"codex": "…", "claude": "…", "agy": "…"}`：没写 `--model` 时用（键也认 `antigravity`、`gemini`） |
+| `allow_commands` | — | 每次都放行的命令开头（字符串或列表），和 `--allow-cmd` 合并 |
+| `agy_seed_model` | — | `transfer --to agy` 那一次调用用的模型（没有就用 `default_models` 的 agy） |
+| `quota_warn_percent` | `15` | 额度剩到这个百分比或更少时提醒 |
+| `agy_quota_group` | `"Gemini"` | 额度提醒看 Antigravity 哪组模型（组名包含它就算；`""` 或 `null` 表示全部） |
+| `statusline_chain`、`statusline_prev` | — | `statusline install` 自己写的：原来的状态栏命令和设置，`uninstall` 用来恢复 |
+| `mcp_ignore` | — | `mcp status` / `sync` 不管的服务器名（列表或逗号分隔） |
+| `scheduled_title_prefixes` | — | 标题以这些开头的对话算自动任务（一个字符串或字符串列表） |
+| `memory_globs` | 见[对话同步](sync.md)的「记忆」 | `{"claude": [glob…], "codex": […], "agy": […]}`：支持 `~`、`$VAR`、`**`，`!` 开头的是排除（不带 `/` 的只比文件名）；写了哪家就盖过哪家的默认 |
+| `digest` | — | `{"claude": 路径, "agy": 路径}`：摘要文件写到哪（`install --digest` 会设默认值） |
+| `inject_max_items` | `3` | 钩子每次最多附几段别家的对话（0–20；0 表示不附对话，只附新增的记忆和提醒） |
+
+环境变量：`CROSS_AI_HOME`（数据目录，默认 `~/.cross-ai`）、`CROSS_AI_LANG`（`en` / `zh`）、`CODEX_HOME`（默认 `~/.codex`）、`CROSS_AI_CODEXBAR`（CodexBar 命令行装在别处时）、`CROSS_AI_DEPTH`（cross-ai 自己设给子进程，≥ 1 时不能再转调）。
+
+数据目录里还有：`calls.jsonl`（调用记录）、`jobs/`、`quota/`、`transfers/`（给 Antigravity 读的记录，最多留 20 份）、`sync/`（同步状态、交接卡数据、锁）、`rules.md`、`skill-en/`。
+
+## 设计取舍
+
+- **只用官方命令行和各自的登录**：不读、不转发登录令牌，不搭代理，不轮换账号。也不用各家的 MCP 服务器当接口：它们改得比命令行快，之前就有插件因此每次启动都报错。
+- **只读是默认**：要对方改文件得明确 `--write`，而且只能交给一家；审查总是只读。
+- **发出去之前去掉疑似密钥**：问题、贴的文件、补丁里像 API key、私钥的东西换成 `[已隐去]`（英文模式 `[REDACTED]`）。对方自己去读工作目录时仍看得到原文。
+- **没审完 ≠ 没问题**：超时、空回答、只交回一份计划，都明确报「没有完成」。退出码 0 不算数。
+- **防止绕圈**：被调用的一方不能再调第三家（`CROSS_AI_DEPTH`），钩子在子进程里也不注入。
+- **不先说自己的结论**：skill 要求助手只给题目和原始材料，免得对方顺着说。
+- **交接卡按规则摘**：不调模型，所以钩子快、不花钱，也不会编出记录里没有的东西。
+- **改用户配置前先备份**，能预演的都有 `--dry-run` / 默认只打印；手改过的东西不覆盖。
+- **钩子不能拖垮宿主**：超时、出错都静默；拿不到锁就跳过这一轮；大量旧会话补交接卡时每次最多花 1.5 秒。
+- **只用 Python 标准库**，3.9 起都能跑。
+
+## 做不到的事和原因
+
+- **只有 Claude Code → Codex 有官方的整段交接接口。** 其余方向是合成的：工具调用只剩一行摘要，太长时删最早的部分。Antigravity 没有任何导入接口，只能调一次模型让它读（所以要 `--confirm-cost`）。
+- **同步和 `transfer` 依赖各家的本机记录格式**，它们不是公开接口，升级可能改。读不出来时有 ⚠ 提示，需要更新 cross-ai。
+- **Antigravity 在 `--print` 下默认不能跑终端命令**，一试常常交回空回答；能放行的只有 `--allow-cmd` 列出的开头。复杂的核查交给 Codex 或 Claude 更合适。
+- **Claude 的额度只能从状态栏拿**：cross-ai 不碰登录令牌，Claude Code 又没有能在脚本里调用、不花额度的查询命令（`/usage` 只在界面里），所以要装 `statusline`，并且只有 Claude Code 命令行刷新状态栏时才更新（桌面版不会）；或者用 CodexBar。Codex 的额度是最近一次用 Codex 时的数。
+- **合成的 Claude Code 会话在桌面版侧栏里看不到**，只能 `claude --resume` 打开。
+- **`--allow-cmd` 不是沙箱**：它只挡明显会改文件的开头（比如 `git log --output=文件` 照样能写）；真正的保护是各家自己的只读模式。
+- **钩子附的是摘要不是全文**；要看全文去 `chats/`。
+- **英文模式下导出的 Markdown 仍是中文**（格式被测试钉住，包括 `[已隐去]`、`[粘贴内容]`、`[附件：…]` 这些标记；交接卡、钩子、摘要文件、`transfer` 里会换成英文），`references/vendors.md` 也只有中文。
+- **Windows 没测过**：后台任务和 `--daemon` 的写法是按文档写的。
+- 如果你另有脚本把 `CLAUDE.md` 抄给别家，`rules status` 会把抄过去的块报成「手改过」：二者选一个用。
+
+## 测试
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+- 测试用 `tests/fake_bin` 里的假 `codex` / `claude` / `agy`，临时 HOME，不花真实额度，不动你的配置。
+- `tests/golden/` 是 v0.1 对同一批假记录导出的 Markdown，改解析逻辑时用它保证导出一个字节都不变（确实要改导出格式时用 `python3 tests/sync_fixtures.py regen` 重新生成）。
+- `tests/test_lang.py` 在英文模式下跑主要命令，检查标准输出、标准错误、发给对方的提示、钩子文字、摘要文件里没有中文。
+
+代码结构：`skills/cross-ai/scripts/cross_ai.py` 是命令入口（ask / review / 后台任务 / check）；`xai_common.py` 放共用的小工具（路径、配置、中英文、隐去密钥、文件锁、后台进程）；`xai_transcripts.py` 是三家本机对话记录唯一的解析器，`xai_cards.py` 从它的结果里摘交接卡；扩展模块 `xai_transfer.py`、`xai_quota.py`、`xai_rules.py`、`xai_mcp.py` 被自动加载，各自用 `register(sub)` 加子命令；`sync/ai_sync.py` 是同步和钩子。
