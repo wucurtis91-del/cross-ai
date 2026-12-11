@@ -59,6 +59,7 @@ cross-ai ask --to codex,agy "SQLite or DuckDB for this?"   # ask several at once
 cross-ai review --to codex,agy                # several apps review uncommitted changes, plus a comparison
 cross-ai transfer --to codex                  # move this whole conversation to Codex
 cross-ai quota                                # quota left in all three, without spending any
+cross-ai mcp serve                            # serve read-only tools to MCP clients
 cross-ai check                                # are the three installed and logged in
 ```
 
