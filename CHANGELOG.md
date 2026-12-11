@@ -2,6 +2,8 @@
 
 ## 未发布 / Unreleased
 
+- `cross-ai mcp serve` 通过标准输入输出向 MCP 客户端提供只读的提问、审查、额度和安装状态工具。
+- `cross-ai mcp serve` exposes read-only ask, review, quota and check tools to MCP clients over stdio.
 - 本机插件目标：`~/.cross-ai/plugins/*.py`（数据目录里，不在仓库里）可以各加一个 `--to` 目标，比如本机跑的模型。插件目标当作没有工具的模型：只能 `ask` / `review`（diff 整段贴进问题，太长就不发给它），`--write` / `--resume` 报错，问题前面说明它没有工具；`ask --help`、`check` 会列出来，坏掉的插件提示一句跳过。写法见 `docs/reference.md`。
 - Local plugin targets: each `~/.cross-ai/plugins/*.py` (in the data dir, not the repository) can add a `--to` target, such as a model running on your machine. Plugin targets are treated as models without tools: `ask` / `review` only (the diff is pasted in, and not sent if too long), `--write` / `--resume` are errors, and the prompt says it has no tools; `ask --help` and `check` list them, and a broken plugin is skipped with a note. See `docs/reference.en.md`.
 - skill 不共用时也能交接：大多数人三家的 skill 文件夹是分开的，cross-ai 不再默认对方也有你在用的 skill。

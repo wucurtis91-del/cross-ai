@@ -143,6 +143,32 @@ cross-ai mcp sync --apply             # run them; --only NAME… / --to claude,a
 - Writes only through the official commands: `claude mcp add-json -s user`, `codex mcp add`, `agy mcp add`.
 - A server that already exists under the same name is left alone (a differing config is only reported). Servers with literal env / header values (or a URL with a query string) are skipped by default; `--include-env` syncs them, and printed commands always show those values as `***`. Bundled servers (Codex plugins, those shipped inside the desktop apps) and names in config `mcp_ignore` are ignored. What the official commands cannot express (a `cwd`, `headersHelper`, Antigravity `variables`, custom headers for Codex, SSE which only Claude supports, …) is skipped with the reason.
 
+### Use cross-ai from Claude Desktop or Cursor
+
+In Claude Desktop open **Settings → Developer → Edit Config**. Add the entry below to `claude_desktop_config.json`, merging it into any existing `mcpServers` object. Replace the command with the absolute path printed by `command -v cross-ai`. Restart Claude Desktop. For Cursor, use the same entry in the project's `.cursor/mcp.json` with `"args": ["mcp", "serve"]`, then enable the server in MCP settings.
+
+```json
+{
+  "mcpServers": {
+    "cross-ai": {
+      "command": "/absolute/path/to/cross-ai",
+      "args": ["mcp", "serve", "--from", "claude"]
+    }
+  }
+}
+```
+
+| Tool | Inputs and result |
+|---|---|
+| `ask` | Required `to` and `prompt`. Optional `cwd`, `files` (relative to `cwd` or absolute), `model`, `effort`, and `timeout` in seconds (default 900). Returns the answer. |
+| `review` | Required `to`. Optional `cwd`, `base` or `commit`, `focus`, and `adversarial`. Returns findings as text and structured data. |
+| `quota` | No arguments. Returns quota windows as text and structured data. |
+| `check` | No arguments. Reports installed CLIs and sign-in status. |
+
+Choose one target per call (`claude`, `codex`, or `agy`). Pass the absolute project directory in `cwd` when launching from a desktop client. Calls are read-only for the project. Asking and reviewing spend the selected vendor's quota. Prompt text, attachments pasted into the prompt, and diffs go through cross-ai's secret redaction. An app reading project files directly can see the originals. The server detects its host from the environment. The Desktop example supplies the host explicitly as a fallback. Self-calls and further delegation by a called app are refused.
+
+The local server uses newline-delimited JSON over standard input and output. It supports per-request discovery in the current revision and the earlier initialization handshake. [Current protocol](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning) · [Handshake](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
+
 ## skills: the three apps' personal skills
 
 Most people keep each app's skills in a separate folder rather than one shared folder; cross-ai does not ask you to merge them.

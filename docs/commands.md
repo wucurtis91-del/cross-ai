@@ -143,6 +143,32 @@ cross-ai mcp sync --apply             # 真的执行；--only NAME… / --to cla
 - 写只用官方命令：`claude mcp add-json -s user`、`codex mcp add`、`agy mcp add`。
 - 某家已有同名的就不动（配置不一样只提示）。带明文环境变量 / header 值（或网址带查询参数）的默认跳过，`--include-env` 才同步；打印命令时这些值一律换成 `***`。各家自带的（Codex 插件、桌面版自带的）和配置项 `mcp_ignore` 里的不管。官方命令表达不了的（设了 `cwd`、`headersHelper`、Antigravity 的 `variables`、Codex 的自定义 header、只有 Claude 支持的 SSE 等）跳过并说明原因。
 
+### 在 Claude Desktop 或 Cursor 里调用 cross-ai
+
+打开 Claude Desktop 的 **Settings → Developer → Edit Config**。把下面的条目加进 `claude_desktop_config.json` 已有的 `mcpServers`，将 `command` 换成 `command -v cross-ai` 输出的绝对路径，保存后重启。Cursor 用项目目录里的 `.cursor/mcp.json`，把同一条目的参数改为 `"args": ["mcp", "serve"]`，再到 MCP 设置里启用。
+
+```json
+{
+  "mcpServers": {
+    "cross-ai": {
+      "command": "/absolute/path/to/cross-ai",
+      "args": ["mcp", "serve", "--from", "claude"]
+    }
+  }
+}
+```
+
+| 工具 | 参数与返回值 |
+|---|---|
+| `ask` | 必填 `to`、`prompt`。可选工作目录 `cwd`、附件 `files`（相对 `cwd` 或绝对路径）、模型 `model`、思考强度 `effort` 和超时秒数 `timeout`（默认 900）。返回回答。 |
+| `review` | 必填 `to`。可选 `cwd`、`base` 或 `commit`、关注点 `focus` 和挑刺模式 `adversarial`。返回审查结果的文本和结构化数据。 |
+| `quota` | 无参数。返回各家额度窗口的文本和结构化数据。 |
+| `check` | 无参数。返回各家命令行的安装和登录状态。 |
+
+每次选一家（`claude`、`codex`、`agy`）。从桌面客户端调用时，用 `cwd` 指定项目的绝对路径。工具对项目只读，提问和审查会消耗目标厂商的额度。发出的提示、贴入提示的附件和补丁沿用密钥脱敏 (redaction) 规则，对方直接读项目文件时仍能看到原文。服务器从环境识别宿主 (host)，上面的 Desktop 示例另用启动参数指定宿主，以便环境无法识别时仍能拦住自调用。被调用方也不能再转调第三家。
+
+本地服务器通过标准输入输出 (stdio) 逐行读写 JSON，同时支持当前协议的按请求发现和早期协议的初始化握手 (handshake)。[现行协议](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning) · [握手规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
+
 ## skills：三家的个人 skill
 
 大多数人三家的 skill 是分开放的，没有合成一个文件夹；cross-ai 不要求你合。

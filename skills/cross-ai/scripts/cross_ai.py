@@ -819,7 +819,7 @@ def announce_skills(skills, targets):
     note(T("附上 skill 的说明：", "Attaching skill instructions: ") + _sep().join(items))
 
 
-def cmd_ask(args):
+def cmd_ask(args, *, prompt_text=None):
     guard_depth()
     host = args.frm or detect_host()
     targets = parse_targets(args.to, host)
@@ -828,7 +828,9 @@ def cmd_ask(args):
     plug = [t for t in targets if t in PLUGINS]
     if plug:
         plugin_ask_checks(args, plug)
-    text = sys.stdin.read() if args.prompt == "-" else args.prompt
+    text = prompt_text
+    if text is None:  # Only the CLI uses "-" as a stdin sentinel.
+        text = sys.stdin.read() if args.prompt == "-" else args.prompt
     if not text.strip():
         die(T("问题是空的。", "The question is empty."))
     cwd = resolve_cwd(args.cwd)
@@ -870,6 +872,7 @@ def cmd_ask(args):
         return Opts(cwd, args.write, args.model or xc.default_model(t), args.effort, args.timeout, extra_dirs,
                     args.keep, args.resume, allow=allow)
 
+    prompt, _ = scrub(prompt)  # Includes filenames and paths in the assembled prompt.
     results = run_many(targets, prompt, opts_for)
     for r in results:
         log_call("ask", host, r, cwd, len(prompt), opts_for(r["target"]))
@@ -1064,7 +1067,7 @@ def review_prompt(info, host, focus, adversarial, patch_file, inline, skill_bloc
           "and verdict approve."),
         "</output_contract>",
     ]
-    return "\n".join(parts) + "\n"
+    return scrub("\n".join(parts) + "\n")[0]  # Also covers focus, refs and filenames.
 
 
 def parse_review(answer):
