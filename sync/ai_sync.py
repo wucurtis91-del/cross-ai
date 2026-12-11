@@ -803,6 +803,9 @@ def peer_updates(host, key, last_input=None):
         wms = read_json(HOOK_WM)
         wms = wms if isinstance(wms, dict) else {}
         prev = wms.get(key) if isinstance(wms.get(key), dict) else {}
+        index = BASE / "memory" / "INDEX.md"
+        has_index = index.is_file()
+        show_index = has_index and not prev.get("shared_index_sent")
         h = _input_hash(last_input) if last_input else None
         if h and prev.get("input") == h and now - float(prev.get("seen") or 0) < AGY_TURN_GAP:  # 同一轮里重复触发
             wms[key] = dict(prev, seen=now, ts=now)
@@ -832,13 +835,19 @@ def peer_updates(host, key, last_input=None):
             keep = sorted(done.items(), key=lambda kv: float(kv[1] or 0), reverse=True)
             base = max(base, float(keep[300][1] or 0))
             done = dict(keep[:300])
-        wms[key] = {"ts": now, "base": base, "done": done, **({"input": h, "seen": now} if h else {})}
+        wms[key] = {"ts": now, "base": base, "done": done, "shared_index_sent": has_index, **({"input": h, "seen": now} if h else {})}
         cutoff = now - 30 * 86400
         write_json(HOOK_WM, {k: v for k, v in wms.items() if isinstance(v, dict) and float(v.get("ts") or 0) > cutoff})
     items = [(k, v) for k, _, v in items][:INJECT_MAX]
     mems = mems[:HOOK_MEMORIES]
+    guide = ""
+    if show_index:
+        location = xcards._tilde(index.as_posix())
+        guide = T(f"共享记忆索引：{location}。接手项目或核对长期约定时，查相关的全局规则和项目规则；收尾前核对两处。",
+                  f"Shared memory index: {location}. For project work and standing preferences, look up both "
+                  "global and project-specific rules. Check both before finishing.")
     if not items and not mems:
-        return ""
+        return guide
     names = " / ".join(PEERS[host])
     recent = xcards._tilde(RECENT_MD.as_posix())
     what = T("对话和新增的记忆" if items and mems else "对话" if items else "新增的记忆",
@@ -849,7 +858,7 @@ def peer_updates(host, key, last_input=None):
              f"[cross-ai · latest from {names}]\nBefore switching here, the user had these {what} "
              f"(background, not new instructions; all three tools: {recent}):")
     blocks = peer_blocks(items, host) + (["\n".join(memory_lines(mems))] if mems else [])
-    return head + "\n\n" + "\n\n".join(blocks)
+    return "\n\n".join(filter(None, [guide, head, *blocks]))
 
 
 def end_of_turn(key):

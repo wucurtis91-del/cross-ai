@@ -79,6 +79,18 @@ class SyncTest(unittest.TestCase):
         recent_top = recent.split("## 最近的自动任务")[0]
         self.assertNotIn("你正被 Codex", recent_top)
 
+    def test_standing_rule_index_survives_quiet_sessions(self):
+        index = self.home / ".cross-ai/memory/INDEX.md"
+        index.parent.mkdir(parents=True)
+        index.write_text("PRIVATE BODY")
+        os.utime(index, (1, 1))
+        for sid in ("first", "second"):
+            payload = json.dumps({"session_id": sid})
+            first = self.sync("hook", "codex", "prompt", stdin=payload)
+            self.assertIn("memory/INDEX.md", first)
+            self.assertNotIn("PRIVATE BODY", first)
+            self.assertNotIn("memory/INDEX.md", self.sync("hook", "codex", "prompt", stdin=payload))
+
     def test_hooks_inject_only_the_other_two(self):
         self.sync("once")
         out = json.loads(self.sync("hook", "codex", "prompt", stdin=json.dumps({"session_id": "s1"})))
