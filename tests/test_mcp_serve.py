@@ -163,6 +163,10 @@ class ServerTest(unittest.TestCase):
                                 clientInfo=CLIENT, capabilities={}), handshake=False)
         self.assertIn("error", replies[9])
         self.assertEqual(replies[2]["result"]["protocolVersion"], "2025-11-25")
+        for asked in ("2025-06-18", "2025-03-26"):
+            older = self.exchange(request(1, "initialize", protocolVersion=asked, clientInfo=CLIENT, capabilities={}),
+                                  handshake=False)
+            self.assertEqual(older[1]["result"]["protocolVersion"], asked)
 
     def test_timeout_and_incomplete_answer_are_tool_errors(self):
         self.env["FAKE_SLEEP"] = "2"

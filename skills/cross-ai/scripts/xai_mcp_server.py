@@ -15,6 +15,10 @@ import xai_common as xc
 
 CURRENT = "2026-07-28"
 LEGACY = "2025-11-25"
+# Older initialize-based revisions whose tool messages this server also satisfies; a client that asks
+# for one of them gets it echoed back, as the lifecycle rules require.
+LEGACY_ALL = (LEGACY, "2025-06-18", "2025-03-26")
+SUPPORTED = [CURRENT, *LEGACY_ALL]
 PREFIX = "io.modelcontextprotocol/"
 INFO = {"name": "cross-ai", "version": xc.VERSION}
 CAPS = {"tools": {}}
@@ -228,19 +232,20 @@ class Server:
         modern = PREFIX + "protocolVersion" in meta
         if modern:
             if version != CURRENT:
-                raise RpcError(-32022, "Unsupported protocol version", {"supported": [CURRENT, LEGACY], "requested": version})
+                raise RpcError(-32022, "Unsupported protocol version", {"supported": SUPPORTED, "requested": version})
             if PREFIX + "clientInfo" in meta and not implementation(meta[PREFIX + "clientInfo"]):
                 raise RpcError(-32602, "Invalid client identity")
             if not isinstance(meta.get(PREFIX + "clientCapabilities"), dict):
                 raise RpcError(-32602, "Missing client capabilities")
         if method == "server/discover" and modern:
-            result = {"supportedVersions": [CURRENT, LEGACY], "capabilities": CAPS, "ttlMs": 0, "cacheScope": "public"}
+            result = {"supportedVersions": SUPPORTED, "capabilities": CAPS, "ttlMs": 0, "cacheScope": "public"}
         elif method == "initialize" and not modern:
             if (self.phase != "new" or not isinstance(params.get("protocolVersion"), str)
                     or not isinstance(params.get("capabilities"), dict) or not implementation(params.get("clientInfo"))):
                 raise RpcError(-32602, "Invalid initialize request")
             self.phase = "initializing"
-            result = {"protocolVersion": LEGACY, "serverInfo": INFO, "capabilities": CAPS}
+            asked = params["protocolVersion"]
+            result = {"protocolVersion": asked if asked in LEGACY_ALL else LEGACY, "serverInfo": INFO, "capabilities": CAPS}
         elif method == "ping":
             result = {}
         elif method in ("tools/list", "tools/call"):
