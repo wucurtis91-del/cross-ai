@@ -58,6 +58,7 @@ cross-ai ask --to codex,agy "SQLite 和 DuckDB 哪个适合这个场景？"   # 
 cross-ai review --to codex,agy                # 几家同时审查没提交的改动，最后给一份对照
 cross-ai transfer --to codex                  # 当前这段对话整段转到 Codex 接着聊
 cross-ai quota                                # 三家剩余额度，不花额度
+cross-ai mcp serve                            # 让 MCP 客户端调用只读工具
 cross-ai check                                # 三家装了没、登录了没
 ```
 

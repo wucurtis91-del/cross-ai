@@ -594,9 +594,18 @@ def cmd_sync(args):
         sys.exit(1)
 
 
+def cmd_serve(args):
+    from xai_mcp_server import serve
+    serve(args)
+
+
 def register(sub):
     p = sub.add_parser("mcp", help=T("看三家的 MCP 服务器，缺的用官方命令补上", "Compare MCP servers across the three and fill gaps"))
     ms = p.add_subparsers(dest="mcp_cmd", required=True)
+    server = ms.add_parser("serve", help=T("通过标准输入输出提供只读工具", "serve read-only tools over stdio"))
+    server.add_argument("--from", dest="frm", choices=VENDORS,
+                        help=T("无法自动识别时指定宿主", "host app when automatic detection is unavailable"))
+    server.set_defaults(func=cmd_serve)
     s = ms.add_parser("status", help=T("服务器 × 三家的对照表", "server × tool matrix"))
     s.add_argument("--json", action="store_true", help=T("输出 JSON（不含环境变量、header 的值和参数里的密钥）",
                                                          "print JSON (no env / header values or secrets in args)"))

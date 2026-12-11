@@ -2,6 +2,9 @@
 
 ## 未发布 / Unreleased
 
+- `cross-ai mcp serve` 通过标准输入输出向 MCP 客户端提供只读的提问、审查、额度和安装状态工具。
+- `cross-ai mcp serve` exposes read-only ask, review, quota and check tools to MCP clients over stdio.
+
 - skill 不共用时也能交接：大多数人三家的 skill 文件夹是分开的，cross-ai 不再默认对方也有你在用的 skill。
   - 新命令 `skills status` / `skills sync`：对照每个 skill 在三家有没有、内容一不一样（同一个文件夹算「共用」）；`sync` 默认只打印，`--apply` 才把缺的复制过去（副本记下来源，原件改了下次更新，手改过的不覆盖）或链接过去（你已经靠链接共用的照样建链接）；几家内容不同时要 `--from … --force`，换下来的先备份。跳过缺 frontmatter 的、太大的、插件和各家自带的；配置项 `skills_ignore`。
   - `ask` / `review` 加 `--skill 名字`：把这个 skill 的 SKILL.md 原文附给对方（只读时把它的文件夹也给对方读）；问题里写了 `/名字`、`$名字`、「名字 skill」的自动附上（`--no-auto-skill` 关掉）。被调用的 Claude 和 Antigravity 本来就不加载 skill 列表，装了也看不到。
