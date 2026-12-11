@@ -18,7 +18,8 @@ INDEX.md 和 RECENT.md 固定用中文写，格式由 tests/golden 钉住；状�
                                             --digest 打开摘要文件；--home 数据目录（写进钩子命令和常驻任务）；
                                             --python 钩子和常驻任务用哪个 Python
     ai_sync.py uninstall [--home PATH]      去掉 install 加的东西（包括它写的摘要文件）
-    ai_sync.py status                       看各家导出了多少、钩子装了没
+    ai_sync.py memory [--dry-run]           同步可选的单向记忆镜像，或先预演
+    ai_sync.py status                       看各家导出了多少、钩子装了没、记忆镜像状态
 
 给包装脚本用的库函数（import ai_sync）：hook_context(host, event, payload) 返回钩子要附上的文字（不打印）。
 
@@ -27,6 +28,7 @@ INDEX.md 和 RECENT.md 固定用中文写，格式由 tests/golden 钉住；状�
                    以 ! 开头的是排除（不带 / 的只比文件名）。没写的那家用默认：Claude
                    ~/.claude/projects/*/memory/*.md（不含索引 MEMORY.md）；Codex $CODEX_HOME/memories/**/*.md
                    （那个目录存在时；不含 raw_memories.md）；Antigravity 没有默认。
+    memory_mirror  选择复制完整记忆的来源应用，可筛选 Claude 项目并指定目标目录（默认关闭，见 docs/sync.md）。
     digest         {"claude": 路径, "agy": 路径}：每次同步写一份另外两家最近的对话和记忆的摘要（≤ 约 6 KB）。
     inject_max_items  钩子最多附几段别家的对话（默认 3，0–20；0 表示只附新增的记忆和提醒）。
     scheduled_title_prefixes  标题以这些开头的对话算自动任务（一个字符串或字符串列表）。
@@ -57,6 +59,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 import xai_cards as xcards  # noqa: E402
 import xai_common as xc  # noqa: E402
+import xai_memory_mirror as xmm  # noqa: E402
 import xai_transcripts as xt  # noqa: E402
 
 HOME = xc.HOME
@@ -527,6 +530,10 @@ def memory_summary(path):
             head = fh.read(MEMORY_HEAD_BYTES)
     except OSError:
         return ""
+    return memory_description(head)
+
+
+def memory_description(head):
     lines = head.lstrip("\ufeff").splitlines()
     if lines and lines[0].strip() == "---":
         end = next((i for i, l in enumerate(lines[1:], 1) if l.strip() == "---"), None)
@@ -538,6 +545,51 @@ def memory_summary(path):
             lines = lines[end + 1:]
     first = next((x for x in (l.strip().lstrip("#").strip() for l in lines) if x), "")
     return snippet(redact(first), MEMORY_LINE_MAX)
+
+
+def configured_mirror():
+    cfg = xc.load_config().get("memory_mirror")
+    if not isinstance(cfg, dict):
+        return None
+    apps = sorted({MEMORY_KEYS[k.lower().strip()] for k in xc.cfg_strings(cfg, "sources")
+                   if k.lower().strip() in MEMORY_KEYS})
+    if not apps:
+        return None
+    dest = cfg.get("destination", "memory-mirror")
+    if not isinstance(dest, str) or not dest.strip():
+        raise ValueError(T("memory_mirror.destination 需要目录名", "memory_mirror.destination must name a directory"))
+    filters = []
+    for key in ("claude_include", "claude_exclude"):
+        values = xc.cfg_strings(cfg, key)
+        raw = cfg.get(key, [])
+        if not isinstance(raw, (str, list)) or len(values) != (len(raw) if isinstance(raw, list) else 1):
+            raise ValueError(T(f"{key} 需要项目名称匹配模式", f"{key} must contain project name patterns"))
+        filters.append(values)
+    return xmm.MemoryMirror((BASE / _expand(dest)).resolve(), BASE, apps, *filters)
+
+
+def mirror_sync(mirror, **options):
+    globs = memory_globs()
+    return mirror.run({app: memory_files(app, globs) for app in mirror.apps}, memory_description, **options)
+
+
+def cmd_memory(dry_run):
+    try:
+        mirror = configured_mirror()
+        if mirror is None:
+            print(T("记忆镜像已关闭", "Memory mirror disabled"))
+            return
+        # A preview must not even create the engine lock file.
+        lock = contextlib.nullcontext(True) if dry_run else locked(5)
+        with lock as ok:
+            if not ok:
+                raise ValueError(T("另一个同步正在跑", "Another sync is running"))
+            report = mirror_sync(mirror, dry_run=dry_run)["memory_mirror"]
+        print(T("记忆镜像预演", "Memory mirror dry run") if dry_run else T("记忆镜像", "Memory mirror"),
+              xc.scrub(str(mirror.root))[0], sep=" — ")
+        print("\n".join(report) or T("副本没有变化", "No copy changes"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(xc.scrub(str(exc))[0])
 
 
 def recent_memories(kinds, since, limit=None):
@@ -749,10 +801,19 @@ def sync_once(wait=0.5, force=False, backfill=CARD_BACKFILL_SECONDS, budget=None
     with locked(wait) as ok:
         if not ok:
             return {"skipped": T("另一个同步正在跑", "another sync is running")}
+        mirror_result = {}
+        try:
+            mirror = configured_mirror()
+            if mirror:
+                mirror_result = mirror_sync(mirror, incremental=True, defer=budget is not None)
+        except (OSError, ValueError) as exc:
+            message = xc.scrub(str(exc))[0]
+            log(T("记忆镜像出错：", "Memory mirror failed: ") + message)
+            mirror_result = {"memory_mirror_error": message}
         fp = fingerprint()
         outputs = [RECENT_MD] + list(digest_paths().values())  # 被删了、或者刚配上摘要文件：照样要写
         if not force and fp == read_json(FP_FILE, []) and all(p.exists() for p in outputs):
-            return {"changed": False}
+            return {"changed": "memory_mirror" in mirror_result, **mirror_result}
         state = read_json(STATE)
         state = state if isinstance(state, dict) else {}
         if state.get("lang", "zh") != xc.lang():
@@ -774,7 +835,7 @@ def sync_once(wait=0.5, force=False, backfill=CARD_BACKFILL_SECONDS, budget=None
         build_recent(state)
         write_json(STATE, state)
         write_json(FP_FILE, [] if pending or deferred else fp)
-        return {"changed": True, **res, **({"cards_pending": True} if pending else {}),
+        return {"changed": True, **res, **mirror_result, **({"cards_pending": True} if pending else {}),
                 **({"deferred": True} if deferred else {}),
                 **({"health": state["health"]} if state.get("health") else {})}
 
@@ -1325,6 +1386,11 @@ def cmd_status(_args):
         print(T(f"{name + ' 钩子':<14} {'已装' if on else '没装'}", f"{name + ' hooks':<18} {'installed' if on else 'not installed'}"))
     globs = memory_globs()
     print(T("记忆文件：", "Memory files: ") + T("，", ", ").join(f"{k} {len(memory_files(k, globs))}" for k in KINDS))
+    try:
+        mirror = configured_mirror()
+        print(mirror.status() if mirror else T("记忆镜像已关闭", "Memory mirror disabled"))
+    except (OSError, ValueError) as exc:
+        print(T("记忆镜像出错：", "Memory mirror failed: ") + xc.scrub(str(exc))[0])
     for host, path in digest_paths().items():
         print(T(f"摘要文件（{host}）：{path}" + ("" if path.exists() else "（还没写）"),
                 f"Digest ({host}): {path}" + ("" if path.exists() else " (not written yet)")))
@@ -1339,6 +1405,8 @@ def main():
         "Claude Code / Codex / Antigravity 对话同步：导出记录、交接卡、钩子、摘要文件",
         "Claude Code / Codex / Antigravity transcript sync: exports, handoff cards, hooks, digest files"))
     sub = ap.add_subparsers(dest="cmd", required=True)
+    m = sub.add_parser("memory", help=T("同步只读记忆镜像", "Sync the read-only memory mirror"))
+    m.add_argument("--dry-run", action="store_true", help=T("预演，不写文件", "Preview without writing"))
     sub.add_parser("once", help=T("增量同步一次", "Sync once (incremental)"))
     sub.add_parser("watch", help=T("常驻，每 3 秒同步一次", "Keep running and sync every 3 seconds"))
     h = sub.add_parser("hook", help=T("给各家钩子调用（从标准输入读钩子 JSON）", "Called by each app's hooks (reads the hook JSON on stdin)"))
@@ -1364,7 +1432,9 @@ def main():
                                                     "If install used --home, the same directory (default: found in the installed hook commands)"))
     sub.add_parser("status", help=T("看各家导出了多少、钩子装了没", "Show export counts and whether the hooks are installed"))
     args = ap.parse_args()
-    if args.cmd == "once":
+    if args.cmd == "memory":
+        cmd_memory(args.dry_run)
+    elif args.cmd == "once":
         print(json.dumps(sync_once(wait=5, backfill=None), ensure_ascii=False))
     elif args.cmd == "watch":
         last_quota = 0.0

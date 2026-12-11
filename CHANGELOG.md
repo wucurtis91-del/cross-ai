@@ -2,6 +2,9 @@
 
 ## 未发布 / Unreleased
 
+- 新增可选的单向记忆镜像 (one-way memory mirror)。`cross-ai sync memory --dry-run` 可预演按应用和 Claude 项目选出的完整笔记，增量同步会跳过疑似密钥并保留手改副本。
+- Add an opt-in one-way memory mirror. Preview full notes by app and Claude project with `cross-ai sync memory --dry-run`. Incremental sync skips suspected secrets and preserves hand-edited copies.
+
 - `cross-ai mcp serve` 通过标准输入输出向 MCP 客户端提供只读的提问、审查、额度和安装状态工具。
 - `cross-ai mcp serve` exposes read-only ask, review, quota and check tools to MCP clients over stdio.
 - 本机插件目标：`~/.cross-ai/plugins/*.py`（数据目录里，不在仓库里）可以各加一个 `--to` 目标，比如本机跑的模型。插件目标当作没有工具的模型：只能 `ask` / `review`（diff 整段贴进问题，太长就不发给它），`--write` / `--resume` 报错，问题前面说明它没有工具；`ask --help`、`check` 会列出来，坏掉的插件提示一句跳过。写法见 `docs/reference.md`。

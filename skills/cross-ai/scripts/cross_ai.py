@@ -1488,6 +1488,11 @@ def load_extensions(sub, names=None):
 
 
 def main():
+    if sys.argv[1:2] == ["sync"]:
+        engine = HERE.parents[2] / "sync" / "ai_sync.py"
+        if not engine.is_file():
+            die(T("请从 cross-ai 仓库或已安装的 cross-ai 命令运行同步", "Run sync from the cross-ai checkout or the installed cross-ai command"))
+        os.execv(sys.executable, [sys.executable, "-I", str(engine), *sys.argv[2:]])
     if len(sys.argv) == 3 and sys.argv[1] == "_job":
         return _job_worker(sys.argv[2])
     load_plugins()
@@ -1572,6 +1577,7 @@ def main():
     s.set_defaults(func=cmd_cancel)
 
     sub.add_parser("check", help=T("看三家命令行装了没、登录了没", "Check whether the three CLIs are installed and logged in")).set_defaults(func=cmd_check)
+    sub.add_parser("sync", help=T("对话和记忆同步", "Sync conversations and memories"))
     load_extensions(sub)
     args = ap.parse_args()
     args.func(args)

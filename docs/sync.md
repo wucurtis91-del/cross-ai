@@ -40,6 +40,33 @@ Antigravity 的 IDE 版和命令行版（`agy`）两边的对话都读。定时�
 
 **记忆**：各家自己记下的长期笔记。默认 Claude `~/.claude/projects/*/memory/*.md`（不含 `MEMORY.md`），Codex `$CODEX_HOME/memories/**/*.md`（目录存在时；不含 `raw_memories.md`），Antigravity 没有默认；用配置项 `memory_globs` 改。每条只取一句话（YAML 头里的 `description`，否则第一行）。
 
+### 单向记忆镜像 (one-way memory mirror)
+
+切换应用后，可以从共享数据目录的 `memory-mirror/INDEX.md` 打开完整笔记。镜像默认关闭。在 `$CROSS_AI_HOME/config.json` 中选择来源即可启用。例如，下面的配置收录 Codex 记忆，以及 Claude 中目录名以 `-work-` 开头且不含 `-private` 的项目。
+
+```json
+{
+  "memory_mirror": {
+    "sources": ["claude", "codex"],
+    "claude_include": ["-work-*"],
+    "claude_exclude": ["*-private*"],
+    "destination": "memory-mirror"
+  }
+}
+```
+
+```bash
+cross-ai sync memory --dry-run   # 预演新增、更新、移除、跳过及原因
+cross-ai sync memory             # 执行，并核对已有副本
+cross-ai sync status             # 查看来源、目录、上次收录和跳过的数量
+```
+
+- `sources` 可选 `claude`、`codex`、`agy`（也认 `antigravity`）。沿用各家的 `memory_globs` 与排除规则。Antigravity 需要先配置记忆路径。移除 `memory_mirror` 或清空 `sources` 会停止同步，已生成的镜像仍可阅读。
+- 两个 Claude 筛选项都可省略。通配符 (glob) 匹配 `memory` 上一级项目目录的名称，区分大小写，排除优先。自定义路径中没有 `memory` 目录时，使用笔记所在目录。目标目录默认是数据目录下的 `memory-mirror/`，相对路径从数据目录算起，也可指定绝对路径。
+- 索引按应用和 Claude 项目分组，显示笔记的 `description` 或第一行正文。不同位置的同名项目各有目录和标题。完整笔记逐字节复制。路径或全文触发现有密钥检测时整份跳过，报告说明原因。
+- 请在来源应用里编辑。源笔记被删除、移出选择范围或后来含有疑似密钥时，会移除清单 (manifest) 中的原样副本。手改过的副本保留在原处，报告列为跳过，索引也会移除它的链接。要恢复同步，先移走手改副本，再运行 `cross-ai sync memory`。目标里已有的非托管文件保留，包括恰好同名的文件。
+- 增量同步 (incremental sync) 比较所选源文件的路径、修改时间和大小。钩子 (hook) 把有变化的镜像交给后台的 `once` 处理。手动命令会重新核对内容。副本、索引和 `manifest.json` 均使用原子写入 (atomic write)，中断后再次运行即可接续。清单包含本机源路径及源文件、副本的 SHA-256 哈希值 (hash)。如果目标已有自己的 `INDEX.md` 或 `manifest.json`，请选择独立目录。
+
 **摘要文件**（`--digest`，可选）：配置项 `digest` 还没设时设成 `~/.claude/rules/cross-ai-recent.md` 和 `~/.gemini/config/rules/cross-ai-recent.md`（只给装了的那家）。每次同步写一份「另外两家最近的对话（最多 6 段）和新增记忆（最多 8 条）」，不超过 6 KB；Antigravity 那份开头带 `trigger: always_on`。这样不靠钩子，每次对话也能读到。同名文件不是 cross-ai 写的就不覆盖；`uninstall` 只删带 cross-ai 标记的。
 
 **⚠ 健康提示**：每家最近 3 天里有动静、大于 1 KB 的最新记录，如果解析或导出出错、解析出 0 个回合（刚打开、还没说话的对话不算），或者有记录文件却一个会话都列不出来，`RECENT.md` 顶上、`status` 里都有 ⚠，钩子每天提醒一次。多半是那家升级改了格式，更新 cross-ai 后自动恢复。
