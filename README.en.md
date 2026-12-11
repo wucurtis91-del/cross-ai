@@ -30,6 +30,7 @@ Version 0.2.1 · [Changelog](CHANGELOG.md) · [中文 README](README.md)
 **Conversation sync** (optional, `sync/ai_sync.py`)
 
 - Incrementally exports all three apps' local transcripts to Markdown, extracts a handoff card per conversation (no model involved), and keeps the newest card of each app in `HANDOFF.md`.
+- An opt-in one-way memory mirror lets you open full notes from the shared directory after switching apps. See the [sync guide](docs/sync.en.md).
 - Through each vendor's hooks: when you switch to another app and send the first message, the other two apps' new activity (handoff cards, newly saved memories) is attached as background; when this app's quota is nearly used up, a note is added.
 - Optional digest files go into the rules folders Claude Code / Antigravity read in every conversation.
 - If one app's transcripts suddenly cannot be read (usually a format change in an update), you get a ⚠ notice instead of silent failure.

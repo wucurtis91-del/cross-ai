@@ -40,6 +40,33 @@ Two more notes may be attached: a ⚠ notice when one app's transcripts cannot b
 
 **Memories** are the long-term notes each app saves itself. Defaults: Claude `~/.claude/projects/*/memory/*.md` (except `MEMORY.md`), Codex `$CODEX_HOME/memories/**/*.md` (if that folder exists; except `raw_memories.md`), none for Antigravity; change them with config `memory_globs`. Only one sentence per memory is used (`description` from the YAML header, else the first line).
 
+### One-way memory mirror
+
+After switching apps, open `memory-mirror/INDEX.md` in the shared data directory to read the full notes. The mirror is off by default. Select sources in `$CROSS_AI_HOME/config.json` to enable it. This example mirrors Codex notes and Claude projects whose directory names start with `-work-` and do not contain `-private`.
+
+```json
+{
+  "memory_mirror": {
+    "sources": ["claude", "codex"],
+    "claude_include": ["-work-*"],
+    "claude_exclude": ["*-private*"],
+    "destination": "memory-mirror"
+  }
+}
+```
+
+```bash
+cross-ai sync memory --dry-run   # preview additions, updates, removals and skips, with reasons
+cross-ai sync memory             # apply and verify existing copies
+cross-ai sync status             # sources, destination and last indexed/skipped counts
+```
+
+- Choose `claude`, `codex`, or `agy` (also `antigravity`). Each uses its existing `memory_globs` and exclusions. Configure a memory glob for Antigravity first. Remove `memory_mirror` or empty `sources` to stop syncing and keep the existing mirror.
+- Both Claude filters are optional. Case-sensitive globs match the project directory name above `memory`, with exclusions taking precedence. For a custom layout without a `memory` directory, the note's containing directory is the project. The destination defaults to `memory-mirror/` under the data directory. Relative destinations use that same base. Absolute paths also work.
+- The index groups links by app and Claude project. Each link shows the note's `description` or first body line. Projects with the same name in different locations get separate folders and headings. Notes are copied byte for byte. If the existing secret detector flags the path or any part of the file, the whole note is skipped and the report gives the reason.
+- Edit notes in the source app. When a source disappears, leaves the selection, or starts matching the secret detector, its clean managed copy is removed. A hand-edited copy stays on disk, is reported as skipped, and drops out of the index. Move it aside and run `cross-ai sync memory` to resume mirroring that note. Unmanaged files are preserved, including files with a matching name.
+- Incremental sync checks selected source paths, modification times and sizes. Hooks hand changes to a background `once` run. The manual command checks the contents again. Copies, the index and `manifest.json` use atomic writes so another run can finish an interrupted update. The manifest records local source paths and SHA-256 hashes of sources and copies. Choose a separate destination if it already has its own `INDEX.md` or `manifest.json`.
+
 **Digest files** (`--digest`, optional): if config `digest` is not set yet, it is set to `~/.claude/rules/cross-ai-recent.md` and `~/.gemini/config/rules/cross-ai-recent.md` (only for the apps that are installed). Every sync writes "the other two apps' recent conversations (up to 6) and new memories (up to 8)" in at most 6 KB; Antigravity's file starts with `trigger: always_on`. That way every conversation sees them, even without hooks. A file of the same name not written by cross-ai is never overwritten; `uninstall` deletes only files carrying cross-ai's marker.
 
 **⚠ Health notices**: for each app, if the newest transcript above 1 KB with activity in the last 3 days fails to parse or export, parses to 0 turns (a conversation that was opened but has no messages yet does not count), or transcript files exist but no session can be listed, a ⚠ appears at the top of `RECENT.md` and in `status`, and the hook mentions it once a day. Usually that app changed its format in an update; updating cross-ai fixes it.
