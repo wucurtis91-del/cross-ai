@@ -32,6 +32,7 @@ Command: `cross-ai` (installed in `~/.local/bin`). If it is not found, use `pyth
 | Antigravity | `claude`, `codex` |
 
 The script detects which app you are and stops you from calling yourself; if it cannot tell, add `--from claude|codex|agy`.
+This machine may also have local plugin targets (say, a locally running model): the `--to` help of `cross-ai ask --help` and `cross-ai check` list them. They are only models without tools, so `ask` / `review` only, and material has to be pasted with `--file`; use them when the user asks for them.
 `agy` can also use Claude models (`agy models` lists them). That uses Antigravity's own quota, not the user's Claude subscription; tell the user when you route work that way.
 
 ## Command cheat sheet

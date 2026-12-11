@@ -4,7 +4,7 @@
 
 在任何一家里直接说「让 Codex 和 Antigravity 一起 review 一下」「问问 Gemini 怎么看」「转到 Codex 接着聊」，助手会照 skill 的说明去调。也可以自己在终端里用。每个命令都有 `--help`。
 
-`--to` 写 `codex`、`claude`、`agy`（`antigravity`、`gemini` 也认），`--from` 写 `claude`、`codex`、`agy`。脚本自己判断你在哪一家里（看各家注入的环境变量），拦住「调自己」；判断不出来时用 `--from` 说明。
+`--to` 写 `codex`、`claude`、`agy`（`antigravity`、`gemini` 也认），装了本机插件的话还有插件加的目标（见[本机插件目标](reference.md)，`ask --help` 会列出来）；`--from` 写 `claude`、`codex`、`agy`。脚本自己判断你在哪一家里（看各家注入的环境变量），拦住「调自己」；判断不出来时用 `--from` 说明。
 
 ## ask：把问题交给另一家
 

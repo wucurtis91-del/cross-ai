@@ -32,6 +32,7 @@ description: 在 Claude Code、Codex、Antigravity 之间互相调用和交接�
 | Antigravity | `claude`、`codex` |
 
 脚本会自动判断你是谁、拦住「调自己」；判断不出来时加 `--from claude|codex|agy`。
+这台电脑上可能还装了本机插件目标（比如本地跑的模型）：`cross-ai ask --help` 的 `--to` 说明和 `cross-ai check` 会列出来。它们只是模型、没有工具，只能 `ask` / `review`，材料要用 `--file` 贴过去；用户点名要它们时才用。
 `agy` 里也能选 Claude 模型（`agy models` 列出），用的是 Antigravity 自己的额度，不占用户的 Claude 订阅；这样分流时要告诉用户。
 
 ## 命令速查

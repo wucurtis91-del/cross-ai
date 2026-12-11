@@ -4,7 +4,7 @@
 
 In any of the three apps, just say "have Codex and Antigravity review this", "ask Gemini what it thinks", "continue this in Codex", and the assistant follows the skill. You can also use it yourself in a terminal. Every command has `--help`.
 
-`--to` takes `codex`, `claude` or `agy` (`antigravity` and `gemini` work too); `--from` takes `claude`, `codex` or `agy`. The script detects which app you are in (from the environment variables each app sets) and refuses to call yourself; if it cannot tell, use `--from`.
+`--to` takes `codex`, `claude` or `agy` (`antigravity` and `gemini` work too), plus any targets your local plugins add (see [local plugin targets](reference.en.md); `ask --help` lists them); `--from` takes `claude`, `codex` or `agy`. The script detects which app you are in (from the environment variables each app sets) and refuses to call yourself; if it cannot tell, use `--from`.
 
 ## ask: hand a question to another app
 
