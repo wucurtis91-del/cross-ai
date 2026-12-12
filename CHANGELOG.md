@@ -2,6 +2,9 @@
 
 ## 未发布 / Unreleased
 
+- 新增 `cross-ai mcp serve --handoff-only`。只向 MCP 客户端提供团队状态和收件箱，直接调用其他工具也会被拒绝。原命令保留全部工具。
+- Add `cross-ai mcp serve --handoff-only` for clients that only need team status and unread mail. The server rejects direct calls to other tools. The default tool set stays unchanged.
+
 - 团队支持按项目配置分工、暂停派单和协调者换岗。并行开发可自动使用本机 Orca，按派单恢复任务，跨仓库验收并定向返工。
 - Add per-project teams, graceful pauses and lead rotation. Parallel edits can use local Orca, resume existing dispatches, verify across repositories and request targeted repairs.
 

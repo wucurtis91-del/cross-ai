@@ -174,8 +174,9 @@ def implementation(info):
 
 
 class Server:
-    def __init__(self, host):
+    def __init__(self, host, *, handoff_only=False):
         self.host = xc.detect_host() or host
+        self.tools = {k: TOOLS[k] for k in ("team_status", "team_inbox")} if handoff_only else TOOLS
         self.phase = "new"
         self.pending = {}
         self.cancelling = set()
@@ -189,7 +190,7 @@ class Server:
         try:
             name = params.get("name")
             args = params.get("arguments", {})
-            if not isinstance(name, str) or name not in TOOLS or not isinstance(args, dict):
+            if not isinstance(name, str) or name not in self.tools or not isinstance(args, dict):
                 raise RpcError(-32602, "Expected a known tool name and an arguments object")
             error = validate_arguments(name, args)
             if error:
@@ -270,7 +271,7 @@ class Server:
                 return
             if "cursor" in params:
                 raise RpcError(-32602, "Unknown cursor")
-            result = {"tools": list(TOOLS.values())}
+            result = {"tools": list(self.tools.values())}
             if modern:
                 result.update(ttlMs=0, cacheScope="public")
         else:
@@ -304,7 +305,7 @@ def reject_constant(value):
 
 def serve(args):
     async def start():
-        await Server(args.frm).listen()
+        await Server(args.frm, handoff_only=args.handoff_only).listen()
 
     asyncio.run(start())
 

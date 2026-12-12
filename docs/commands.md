@@ -181,6 +181,8 @@ cross-ai mcp sync --apply             # 真的执行；--only NAME… / --to cla
 }
 ```
 
+只需交接信息时，运行 `cross-ai mcp serve --handoff-only`，或把 `--handoff-only` 加到上面的 `args`。此服务只提供 `team_status` 和 `team_inbox`，其他工具即使按名称直接调用也会被拒绝。仍需限制可访问的客户端，知道团队 ID 的客户端可以读取该本地团队的摘要和未读消息。省略此参数保留全部工具。
+
 | 工具 | 参数与返回值 |
 |---|---|
 | `ask` | 必填 `to`、`prompt`。可选工作目录 `cwd`、附件 `files`（相对 `cwd` 或绝对路径）、模型 `model`、思考强度 `effort` 和超时秒数 `timeout`（默认 900）。返回回答。 |

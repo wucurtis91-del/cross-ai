@@ -64,6 +64,7 @@ cross-ai review --to codex,agy                # 几家同时审查没提交的�
 cross-ai transfer --to codex                  # 当前这段对话整段转到 Codex 接着聊
 cross-ai quota                                # 三家剩余额度，不花额度
 cross-ai mcp serve                            # 让 MCP 客户端调用只读工具
+cross-ai mcp serve --handoff-only             # 只开放团队状态和未读消息
 cross-ai check                                # 三家装了没、登录了没
 ```
 

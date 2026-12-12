@@ -181,6 +181,8 @@ In Claude Desktop open **Settings → Developer → Edit Config**. Add the entry
 }
 ```
 
+For handoffs, run `cross-ai mcp serve --handoff-only` or append `--handoff-only` to `args` above. This server exposes only `team_status` and `team_inbox` and rejects direct calls to other tools. Limit access to trusted clients. Anyone with access and a team ID can read that local team's summary and unread mail. Omit the flag for the full tool set.
+
 | Tool | Inputs and result |
 |---|---|
 | `ask` | Required `to` and `prompt`. Optional `cwd`, `files` (relative to `cwd` or absolute), `model`, `effort`, and `timeout` in seconds (default 900). Returns the answer. |

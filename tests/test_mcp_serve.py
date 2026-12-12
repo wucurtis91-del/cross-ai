@@ -85,6 +85,29 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(len(cli("inbox", run)["messages"]), 1)
         self.assertFalse((self.home / "log").exists())
 
+    def test_handoff_only_filters_catalog_and_rejects_direct_calls(self):
+        team = json.loads(subprocess.check_output(
+            [sys.executable, str(SCRIPT), "team", "create", "--from", "claude", "--max-calls", "0",
+             "offline", "--json"], cwd=self.home, env=self.env))["id"]
+        for modern in (False, True):
+            with self.subTest(modern=modern):
+                meta = {"_meta": META} if modern else {}
+                requests = [request(2, "tools/list", **meta)]
+                for i, (name, arguments) in enumerate([
+                    ("team_status", {"id": team}), ("team_inbox", {"id": team}),
+                    ("ask", {"to": "codex", "prompt": "test"}), ("review", {"to": "codex"}),
+                    ("check", {}), ("quota", {}),
+                ], 3):
+                    requests.append(request(i, "tools/call", name=name, arguments=arguments, **meta))
+                r = self.exchange(*requests, handshake=not modern, flags=("--handoff-only",))
+                self.assertEqual({t["name"] for t in r[2]["result"]["tools"]}, {"team_status", "team_inbox"})
+                self.assertEqual(r[3]["result"]["structuredContent"]["coordinator"], "claude")
+                self.assertEqual(r[4]["result"]["structuredContent"]["messages"], [])
+                for i in range(5, 9):
+                    self.assertEqual(r[i]["error"]["code"], -32602)
+        self.assertFalse((self.home / "log").exists())
+        self.assertFalse((self.home / "prompts").exists())
+
     def test_handshake_catalog_and_ping(self):
         replies = self.exchange(request("list", "tools/list"), request(3, "ping"))
         self.assertEqual(set(replies), {1, "list", 3})
