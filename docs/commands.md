@@ -2,6 +2,8 @@
 
 用 `cross-ai team plan` 离线预览分工。需要多方互评、并行开发或跨会话接手时，参阅[团队协作指南](../skills/cross-ai/references/team.md)和[独立工作区与验收](team-workspaces.md)。
 
+三家都能协调，支持按项目指定开发和复核成员。`cross-ai team route '目标'` 离线建议分工。独立并行写入可自动使用本机 Orca，详见[换岗与跨仓库协作](../skills/cross-ai/references/orca.md)。
+
 [← README](../README.md) · [English](commands.en.md)
 
 在任何一家里直接说「让 Codex 和 Antigravity 一起 review 一下」「问问 Gemini 怎么看」「转到 Codex 接着聊」，助手会照 skill 的说明去调。也可以自己在终端里用。每个命令都有 `--help`。

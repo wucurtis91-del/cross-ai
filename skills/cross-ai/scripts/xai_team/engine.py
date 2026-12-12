@@ -1,11 +1,8 @@
 """Cooperative DAG runner: one scheduler lease per team, short state transactions only."""
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-import contextlib
 import copy
-import json
 import os
 from pathlib import Path
-import shlex
 import subprocess
 import sys
 import time
@@ -14,8 +11,9 @@ from uuid import uuid4
 import xai_common as xc
 import xai_workspace as ws
 from xai_common import T
+from . import orca, projects
 from .plan import clean, LOCAL, require, TeamError
-from .store import edit, event, folder, question, read, refresh, task
+from .store import edit, event, folder, handoff, question, read, reassign, refresh, task
 from .worker import format_reply, input_data, perform, SCRIPT
 
 
@@ -28,9 +26,15 @@ def reset(s, key, feedback=""):
             break
         dirty.update(more)
     require(not any(t["status"] == "running" and t["id"] in dirty for t in s["tasks"]), "Task still running")
+    require(not any(orca.pending(t) and t["id"] in dirty for t in s["tasks"]),
+            "Orca work outstanding. Resume without --retry to reconnect")
     for t in s["tasks"]:
         if t["id"] not in dirty:
             continue
+        if t["owner"] == s["coordinator"]:
+            replacement = s.get("previous_lead")
+            require(replacement and replacement != t["owner"], "Reassign before retrying the lead's work")
+            reassign(t, replacement)
         for field in ("output", "answer", "checks", "verified", "reviewed", "approved", "retry_at", "question",
                       "repairable", "retryable", "fix", "pid", "dispatch", "selection"):
             t.pop(field, None)
@@ -45,7 +49,8 @@ def reset(s, key, feedback=""):
 
 
 def review_output(s, output):
-    require(ws.check_output(s["cwd"], s["base"], folder(s["id"]), Path(output["cwd"]).name, output),
+    key = Path(output["cwd"]).name
+    require(ws.check_output(*projects.scope(s, task(s, key)), folder(s["id"]), key, output),
             "Candidate changed. Rebuild before continuing")
 
 
@@ -78,7 +83,8 @@ def auto_fix(s, writable):
         if failed["status"] != "failed" or not failed.get("repairable"):
             continue
         evidence = (failed.get("answer") or failed["detail"])[:4000]
-        writers = [t for t in s["tasks"] if t["kind"] == "write" and t["status"] == "done"]
+        writers = [t for t in s["tasks"] if t["kind"] == "write" and t["status"] == "done"
+                   and projects.alias(t) == projects.alias(failed)]
         if s["mode"] == "race":
             selected = task(s, "select").get("selection")
             chosen = selected if failed["kind"] == "review" else failed["needs"][0]
@@ -100,6 +106,8 @@ def auto_fix(s, writable):
 def limits(s, t, prompt):
     if t["kind"] in LOCAL:
         return 0, ""
+    if t["owner"] == s["coordinator"]:
+        return 0, "Reassign before calling the coordinator"
     cost = xc.estimate_cost(t["owner"], len(prompt))
     reserved = sum(x.get("reserved", 0) for x in s["tasks"])
     if s["calls"] >= s["max_calls"]:
@@ -116,6 +124,10 @@ def limits(s, t, prompt):
 
 
 def dispatch(s, t):
+    if orca.pending(t):
+        t.update(status="running", detail="Reconnecting to Orca")
+        event(s, "reconnect", task=t["id"], dispatch=t["dispatch"])
+        return copy.deepcopy(s), dict(t, _input="")
     try:
         prompt = "" if t["kind"] in LOCAL else input_data(s, t)
         if t["kind"] == "review":
@@ -144,6 +156,16 @@ def settle(s, key, did, result):
         return
     t.pop("pid", None)
     t.pop("pending_reply", None)
+    if result.get("orca"):
+        t["orca"] = t["attempts"][-1]["orca"] = result["orca"]
+    if orca.pending(t):
+        # This is still the original call. Leave its reservation and delivery ID intact.
+        if result["status"] == "waiting" and not t.get("question"):
+            msg = question(s, key, result["detail"])
+            t["orca"]["local_question"] = msg["id"]
+        t.update(status="waiting" if t.get("question") else "blocked", detail=result["detail"])
+        event(s, "orca-pending", task=key, dispatch=did)
+        return
     reserve = t.pop("reserved", 0)
     if result.get("dispatched") is False and t["kind"] not in LOCAL:
         s["calls"] -= 1
@@ -195,6 +217,8 @@ def finalize(s):
                 t["status"] = "cancelled"
     elif states == {"done"}:
         status = "done"
+    elif s.get("pause"):
+        status = "blocked"
     elif states.intersection(("waiting", "blocked")):
         status = "blocked"
     else:
@@ -202,6 +226,8 @@ def finalize(s):
     s["status"] = status
     s["reason"] = " · ".join(f"{t['id']} {t['detail'][:130]}" for t in s["tasks"]
                              if t["status"] in ("waiting", "failed", "blocked"))[:600]
+    if s.get("pause") and status == "blocked":
+        s["reason"] = T("已暂停派单，可交接或继续。", "Paused. Ready for takeover or resume. ") + s["reason"]
     s["verdict"] = ("incomplete" if status != "done" else
                     "needs-attention" if any(t.get("approved") is False for t in s["tasks"]) else
                     "verified" if any(t.get("verified") for t in s["tasks"]) else
@@ -217,7 +243,8 @@ def run_loop(run, checks, write, budget, elapsed):
 
     def invoke(snapshot, t):
         try:
-            return perform(snapshot, t, checks, min(snapshot["timeout"], max(.01, deadline - time.monotonic())))
+            return perform(snapshot, t, checks.get(projects.alias(t), []),
+                           min(snapshot["timeout"], max(.01, deadline - time.monotonic())))
         except (ValueError, OSError, ws.WorkspaceError, subprocess.SubprocessError) as exc:
             return dict(status="failed", detail=xc.scrub(str(exc))[0][:800])
 
@@ -234,18 +261,18 @@ def run_loop(run, checks, write, budget, elapsed):
                     except Exception as exc:
                         result = dict(status="failed", detail=xc.scrub(str(exc))[0][:500])
                     settle(s, key, did, result)
-                if not running and not s.get("cancel"):
+                if not running and not s.get("cancel") and not s.get("pause"):
                     auto_fix(s, write)
                 refresh(s)
                 delayed = False
                 for t in s["tasks"]:
-                    if s.get("cancel") or len(running) + len(dispatched) >= s["parallel"]:
+                    if s.get("cancel") or s.get("pause") or len(running) + len(dispatched) >= s["parallel"]:
                         break
                     if t["status"] != "ready":
                         continue
                     if t["kind"] in ("gate", "select"):
                         t.update(status="waiting", detail=T("等待决定", "Decision required"))
-                    elif t["kind"] == "verify" and not checks:
+                    elif t["kind"] == "verify" and not checks.get(projects.alias(t)):
                         t.update(status="blocked", detail=T("请指定 --check 验收命令", "Provide a trusted --check"))
                     elif t["kind"] == "write" and not write:
                         t.update(status="blocked", detail="--write required")
@@ -280,6 +307,9 @@ def recover(s):
         if t["status"] != "running":
             continue
         require(not xc.pid_alive(t.get("pid")), "Worker may still be live. Wait before recovery")
+        if orca.pending(t):
+            t.update(status="waiting" if t.get("question") else "ready", detail="Resume to reconnect to Orca")
+            continue
         reply = t.pop("pending_reply", None)
         if (not s.get("cancel") and t["kind"] in ("ask", "critique", "judge")
                 and isinstance(reply, dict) and reply.get("owner") == t["owner"]
@@ -326,9 +356,7 @@ def prepare(s, args):
         require(t["kind"] != "write" or args.write, "Inspect the existing workspace and pass --write")
         if args.to:
             require(args.to != s["coordinator"] and t["kind"] not in LOCAL, "Choose a different peer")
-            t["owner"] = args.to
-            t.pop("model", None)
-            t.pop("effort", None)
+            reassign(t, args.to)
         reset(s, args.retry, t.get("fix", ""))
     elif args.to:
         raise TeamError("Use --to with --retry")
@@ -339,14 +367,18 @@ def prepare(s, args):
         require(args.write, "Review the plan and pass --write to allow isolated edits")
     if any(t["kind"] == "write" for t in s["tasks"]):
         if s["base"] is None:
-            s["base"] = ws.baseline(s["cwd"])
+            s["bases"] = {key: ws.baseline(path) for key, path in projects.roots(s).items()}
+            s["base"] = s["bases"]["main"]
+            require(len(s["bases"]) == 1 or all(s["bases"].values()), "Bind only clean Git roots for multi-repo work")
         else:
             for t in s["tasks"]:
                 if t["kind"] in ("write", "integrate") and t.get("output"):
                     review_output(s, t["output"])
     if s["status"] == "done":
         return False
-    s.update(status="running", pid=os.getpid(), cancel=False, reason="", heartbeat=time.time(),
+    if args.write:
+        orca.preflight(s)
+    s.update(status="running", pid=os.getpid(), cancel=False, pause=False, reason="", heartbeat=time.time(),
              launch=os.environ.get("CROSS_AI_LAUNCH") or uuid4().hex)
     event(s, "coordinating", host=s["coordinator"])
     return True
@@ -371,9 +403,37 @@ def background(run):
     raise TeamError("Launch unconfirmed, check team status before retrying")
 
 
+def takeover(s, args):
+    """Called only while holding both the scheduler lease and the state lock."""
+    previous = s["coordinator"]
+    if args.host == previous:
+        return handoff(s)
+    require(not s.get("cleaned"), "Archived team")
+    if s["status"] == "running":
+        require(not xc.pid_alive(s.get("pid")), "Use team pause before takeover")
+        recover(s)
+        if not s.get("cancel") and any(orca.pending(t) and t["status"] == "ready" for t in s["tasks"]):
+            s.update(status="ready", reason=T("待接回已有 Orca 派单", "Ready to reconnect to Orca"))
+        else:
+            finalize(s)
+    moving = [t for t in s["tasks"] if t["owner"] == args.host and t["status"] != "done" and not orca.pending(t)]
+    require(not moving or args.swap, "Reassign unfinished work or use --swap")
+    for t in moving:
+        reassign(t, previous)
+    s.update(coordinator=args.host, previous_lead=previous)
+    event(s, "takeover", host=args.host, previous=previous, moved=[t["id"] for t in moving])
+    return handoff(s)
+
+
 def command(args):
     run, op = args.id, args.action
     s = read(run)
+    if op == "pause":
+        with edit(run) as s:
+            require(s["status"] == "running" and xc.pid_alive(s.get("pid")), "No active scheduler")
+            s["pause"] = True
+            event(s, "pause-requested")
+            return handoff(s)
     if op == "cancel":
         with edit(run) as s:
             require(s["status"] != "done", "Already done")
@@ -382,6 +442,10 @@ def command(args):
                 recover(s)
                 s["status"] = "interrupted"
             if s["status"] != "running":
+                for t in s["tasks"]:
+                    if orca.pending(t):
+                        orca.stop(t)
+                        settle(s, t["id"], t["dispatch"], dict(status="cancelled", detail="Cancelled", orca=t["orca"]))
                 finalize(s)
             return s
     if op in ("run", "resume") and args.background:
@@ -389,6 +453,9 @@ def command(args):
     with xc.locked(folder(run) / "runner.lock") as held:
         require(held, "An active coordinator already owns this run")
         try:
+            if op == "takeover":
+                with edit(run) as s:
+                    return takeover(s, args)
             if op == "ci":
                 return ci(args)
             if op in ("resolve", "select"):
@@ -397,15 +464,22 @@ def command(args):
             if op == "cleanup":
                 with edit(run) as s:
                     require(s["status"] in ("done", "cancelled"), "Settle or cancel before cleanup")
-                    removed = ws.cleanup(s["cwd"], s["base"], folder(run)) if s["base"] else []
+                    orca.release(s)
+                    removed = []
+                    if s["base"]:
+                        for name in projects.roots(s):
+                            removed.extend(ws.cleanup(*projects.scope(s, {"repo": name}), folder(run)))
                     s["cleaned"] = True
                     event(s, "cleanup", count=len(removed))
                     return {"removed": removed}
-            checks = [shlex.split(c) for c in args.check]
-            require(all(c and all("\0" not in x for x in c) for c in checks), "Invalid verification command")
+            checks = projects.checks(s, args)
             with edit(run) as s:
                 if not prepare(s, args):
                     return s
+                if any(checks.values()):
+                    # These are handoff hints only. A new invocation still needs explicit trusted argv.
+                    s["check_hints"] = {k: [[xc.scrub(x)[0] for x in cmd] for cmd in group]
+                                        for k, group in checks.items()}
             return run_loop(run, checks, args.write, s["seconds"] - s["elapsed"], s["elapsed"])
         except ws.WorkspaceError as exc:
             raise TeamError(str(exc)) from exc
@@ -428,7 +502,8 @@ def ci(args):
     require(0 <= args.wait <= 3600, "Invalid CI wait")
     end = time.monotonic() + args.wait
     while True:
-        result = xai_ci.inspect(s["cwd"], args.revision, min(30, max(1, int(end-time.monotonic()))) if args.wait else 30)
+        source, _ = projects.scope(s, candidates[0])
+        result = xai_ci.inspect(source, args.revision, min(30, max(1, int(end-time.monotonic()))) if args.wait else 30)
         if result["status"] != "pending" or time.monotonic() >= end:
             break
         time.sleep(min(5, max(0, end-time.monotonic())))
@@ -446,7 +521,8 @@ def ci(args):
             finalize(state)
         event(state, "ci", status=result["status"], revision=args.revision)
         if result["status"] == "failed":
-            writers = [t for t in state["tasks"] if t["kind"] == "write" and t["status"] == "done"]
+            writers = [t for t in state["tasks"] if t["kind"] == "write" and t["status"] == "done"
+                       and projects.alias(t) == projects.alias(candidates[0])]
             if state["mode"] == "race":
                 writers = [t for t in writers if t["id"] == candidates[0]["needs"][0]]
             if args.task:

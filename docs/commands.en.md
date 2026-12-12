@@ -2,6 +2,8 @@
 
 Try `cross-ai team plan` for an offline preview. See the [team guide](../skills/cross-ai/references/team.en.md) and [workspace and verification guide](team-workspaces.en.md) for assignments, councils and parallel development.
 
+Any client can lead. Choose project-specific authors and reviewers or use `cross-ai team route 'goal'` for offline guidance. Parallel edits can use local Orca. See [role rotation and multiple repositories](../skills/cross-ai/references/orca.en.md).
+
 [← README](../README.en.md) · [中文](commands.md)
 
 In any of the three apps, just say "have Codex and Antigravity review this", "ask Gemini what it thinks", "continue this in Codex", and the assistant follows the skill. You can also use it yourself in a terminal. Every command has `--help`.

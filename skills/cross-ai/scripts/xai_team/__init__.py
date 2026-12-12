@@ -6,7 +6,7 @@ import sys
 
 import xai_common as xc
 from xai_common import T
-from . import store
+from . import routing, store
 from .plan import MODES, VENDORS, TeamError, plan, require
 
 
@@ -22,15 +22,26 @@ def parser():
             p.add_argument("id")
         p.add_argument("--json", action="store_true")
         return p
-    for name in ("plan", "create"):
-        p = command(name, T("预览分工" if name == "plan" else "创建任务单",
-                            "Preview" if name == "plan" else "Save a plan"), False)
-        p.add_argument("goal", nargs="?")
+    for name, help_text in (("plan", T("预览分工", "Preview")), ("create", T("创建任务单", "Save a plan")),
+                            ("route", T("离线建议协作方式", "Recommend a strategy offline")),
+                            ("profile", T("本地项目分工", "Local project defaults"))):
+        p = command(name, help_text, False)
         p.add_argument("--from", dest="host", choices=VENDORS)
         p.add_argument("--to", help="claude,codex,agy")
-        p.add_argument("--mode", choices=MODES, default="auto")
-        p.add_argument("--file", help="JSON task graph")
         p.add_argument("--cwd")
+        p.add_argument("--backend", choices=routing.BACKENDS)
+        if name == "profile":
+            p.add_argument("--reviewer", choices=VENDORS)
+            group = p.add_mutually_exclusive_group()
+            group.add_argument("--save", action="store_true")
+            group.add_argument("--clear", action="store_true")
+            continue
+        p.add_argument("goal", nargs="?")
+        p.add_argument("--mode", choices=MODES, default="auto")
+        if name == "route":
+            continue
+        p.add_argument("--file", help="JSON task graph")
+        p.add_argument("--repo", action="append", default=[], metavar="NAME=PATH", help="Bind a second repository")
         p.add_argument("--reviewer", choices=VENDORS)
         p.add_argument("--max-calls", type=int)
         p.add_argument("--max-tokens", type=int, default=0)
@@ -40,6 +51,7 @@ def parser():
         p.add_argument("--parallel", type=int, default=2)
         p.add_argument("--retries", type=int, default=0)
         p.add_argument("--fix-rounds", type=int, default=0)
+    command("doctor", T("只读检查本机 Orca 与项目", "Check local Orca and project"), False).add_argument("--cwd")
     command("list", T("团队列表", "List teams"), False).add_argument("--cwd")
     command("handoff", T("接手摘要", "Handoff"))
     p = command("status", T("查看状态", "Status"))
@@ -52,8 +64,10 @@ def parser():
     p.add_argument("--revision", required=True)
     p.add_argument("--task", help="Route a confirmed failure to the owning writer")
     p.add_argument("--wait", type=int, default=0)
-    command("takeover", T("切换协调者", "Transfer coordination")).add_argument(
-        "--from", dest="host", choices=VENDORS, required=True)
+    p = command("takeover", T("切换协调者", "Transfer coordination"))
+    p.add_argument("--from", dest="host", choices=VENDORS)
+    p.add_argument("--swap", action="store_true", help="Move unfinished assignments to the outgoing lead")
+    command("pause", T("完成当前工作后暂停派单", "Drain active tasks before handoff"))
     for name in ("send", "ask", "reply", "ack", "inbox"):
         p = command(name, T("团队消息", "Team messages"))
         if name in ("send", "ask", "inbox"):
@@ -70,6 +84,7 @@ def parser():
         p = command(name, T("执行或继续", "Run or resume"))
         p.add_argument("--write", action="store_true")
         p.add_argument("--check", action="append", default=[], help="Trusted verification command, no shell")
+        p.add_argument("--check-in", action="append", default=[], metavar="NAME=COMMAND")
         p.add_argument("--background", action="store_true")
         p.add_argument("--retry", metavar="TASK")
         p.add_argument("--to", choices=VENDORS)
@@ -89,8 +104,19 @@ def parser():
 
 def dispatch(args):
     op = args.action
+    require(not xc.in_orca_assignment(), "Use Orca to report this assignment. Nested calls are disabled")
+    if op == "takeover":
+        args.host = args.host or xc.detect_host()
+        require(args.host in VENDORS, "Choose the incoming coordinator with --from")
     if os.environ.get(xc.DEPTH_ENV, "0") not in ("0", ""):
         require(op in ("inbox", "send", "ask", "reply", "ack"), "Worker cannot coordinate or start calls")
+    if op == "route":
+        return routing.route(args)
+    if op == "profile":
+        return routing.profile(args)
+    if op == "doctor":
+        from . import orca
+        return orca.doctor(routing.project(args))
     if op in ("create", "plan"):
         data = plan(args)
         if op == "plan":
@@ -106,22 +132,14 @@ def dispatch(args):
         with store.edit(args.id) as s:
             t = store.task(s, args.task)
             require(s["status"] not in ("running", "done", "cancelled") and t["owner"] != "local"
-                    and args.to != s["coordinator"] and t["status"] in ("pending", "ready", "blocked"),
+                    and args.to != s["coordinator"] and t["status"] in ("pending", "ready", "blocked")
+                    and t.get("orca", {}).get("phase") not in ("active", "launching"),
                     "Choose an unstarted task and a different peer")
-            t["owner"] = args.to
-            t.pop("model", None)
-            t.pop("effort", None)
+            store.reassign(t, args.to)
             store.event(s, "assign", task=t["id"], owner=args.to)
             return store.brief(s)
     if op == "handoff":
         return store.handoff(store.observe(args.id))
-    if op == "takeover":
-        with store.edit(args.id) as state:
-            require(not any(t["owner"] == args.host and t["status"] != "done" for t in state["tasks"]),
-                    "Reassign unfinished work before switching to this host")
-            state["coordinator"] = args.host
-            store.event(state, "takeover", host=args.host)
-            return store.handoff(state)
     if op == "inbox":
         return store.mailbox(store.read(args.id), args)
     if op in ("send", "ask", "reply", "ack"):
@@ -143,7 +161,8 @@ def render(data):
         return json.dumps(data, ensure_ascii=False)
     heading = (T("仅预览，使用 team create 保存任务", "Preview only. Use team create to save")
                if data.get("preview") else f"{data['id']}  {data['status']}")
-    summary = f"{data.get('coordinator', '')} · {data['calls']}/{data['max_calls']} " + T("次调用", "calls")
+    summary = (f"{data.get('coordinator', '')} · {data.get('backend', 'relay')} · "
+               f"{data['calls']}/{data['max_calls']} " + T("次调用", "calls"))
     if data.get("verdict"):
         completed = sum(t["status"] == "done" for t in data["tasks"])
         summary += f" · {completed}/{len(data['tasks'])} " + T("已完成", "completed") + " · " + data["verdict"]
@@ -154,15 +173,29 @@ def render(data):
     if unread:
         summary += f" · {unread} " + T("未读", "unread")
     lines = [heading + "  " + data["title"], summary]
+    if data.get("backend_reason"):
+        lines.append("Orca · " + data["backend_reason"])
     for m in data.get("unresolved", []):
         lines.append(T("待回复", "Reply needed") + f" · {m['sender']} → {m['to']} · {m['id']}")
     if data.get("estimate"):
         lines.append(T("首次执行预估下限（含启动开销）", "Initial estimate incl. startup") +
                      f" ~{data['estimate']:,} tokens")
     for t in data["tasks"]:
-        lines.append(f"  {t['id']:<15} {t['owner']:<7} {t['status']:<10} {t['title']}  {t['detail']}")
+        repo = "[" + t["repo"] + "] " if t.get("repo", "main") != "main" else ""
+        lines.append(f"  {t['id']:<15} {t['owner']:<7} {t['status']:<10} {repo}{t['title']}  {t['detail']}")
         if t.get("artifact"):
             lines.append("    " + t["artifact"])
+    if data.get("orca_run"):
+        lines.append("Orca · " + data["orca_run"])
+    if data.get("transfers"):
+        last = data["transfers"][-1]
+        moved = ", ".join(last.get("moved", []))
+        lines.append(f"{last.get('previous', '?')} → {last['host']}" + (" · " + moved if moved else ""))
+    if data.get("pending_checks"):
+        lines.append(T("验收前请核对上次命令", "Confirm prior commands before checking") + " · "
+                     + ", ".join(data["pending_checks"]))
+        for name, commands in data.get("check_hints", {}).items():
+            lines.append("  " + name + " · " + json.dumps(commands, ensure_ascii=False))
     for key, path in data.get("drafts", {}).items():
         lines.append(T("重试前的草稿", "Draft before retry") + f" · {key} · {path}")
     if data.get("reason"):

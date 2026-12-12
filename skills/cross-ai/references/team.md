@@ -1,12 +1,12 @@
 # cross-ai 团队协作指南
 
-一个任务可以跨 Claude Code、Codex 和 Antigravity 接力。日常提问直接用 `cross-ai ask`。需要分工、比较多个方案或留待接手时再用 `team`。以下例子由 Codex 协调。在其他客户端把 `--from` 换成实际宿主，把 `--to` 换成其他成员。
+Claude Code、Codex、Antigravity 都能接手协调。新任务默认由当前客户端主持，日常提问用 `cross-ai ask`。详见[项目偏好、换岗与本机 Orca](orca.md)。
 
 ## 第一次使用
 
 ```sh
-cross-ai team plan --from codex --to claude,agy '检查异常处理和梳理缺失测试'
-cross-ai team create --from codex --to claude,agy --max-calls 2 '检查异常处理和梳理缺失测试'
+cross-ai team plan --from claude --to codex,agy '检查异常处理和梳理缺失测试'
+cross-ai team create --from claude --to codex,agy --max-calls 2 '检查异常处理和梳理缺失测试'
 ```
 
 这两步都不会调用模型。`plan` 只预览，`create` 保存任务。把下面的 `ID` 换成 **create 返回的编号**。先确认分工、发给其他模型的材料和可用额度。运行后每次调用都会使用相应账户的额度。
@@ -36,7 +36,7 @@ cross-ai team inbox ID
 
 - 用 `team send ID --to task1 '补充限制'` 留言。成员在下次取任务时收到，也能主动查收。不会强制打断对方正在生成的回答。
 - 用 `team ask ID --sender task1 '兼容旧接口吗'` 挂起等待决策。查看收件箱后用 `team reply ID 消息编号 '保留旧接口'` 答复。`team ack ID 消息编号` 只标记阅读。需要重新调用时用 `team resume ID --add-calls 1`，先确认追加额度。
-- 明确重试失败项用 `team resume ID --retry task2 --to claude --add-calls 1`，依赖它的旧验收会失效。更换未开工成员用 `team assign ID task1 --to agy`。新协调者不能还有分配给自己的未完成项，先调整分工再 `team takeover ID --from claude`。
+- 明确重试失败项用 `team resume ID --retry task2 --to claude --add-calls 1`，依赖它的旧验收会失效。更换未开工成员用 `team assign ID task1 --to agy`。`team takeover ID --swap` 把新协调者未派出的工作转给上一位协调者，保留已经发出的 Orca 任务。
 - `team cancel ID` 请求停止。`team cleanup ID` 只在完成或取消后清理可安全移除的工作树。先保存需要的交付物。任务和消息保存在本机，默认位于 `~/.cross-ai/teams/`。MCP 的 `team_status` 与 `team_inbox` 都只需 `id`，查询不会代为确认消息。
 
 ## 并行写代码
@@ -64,8 +64,8 @@ cross-ai team run ID --write --check 'python3 -m unittest discover -s tests'
 
 ## 异常退出后如何接手
 
-1. 先运行 `cross-ai team handoff ID`，再用 `cross-ai team status ID --wait 30` 判断原协调进程是否仍在运行。切换协调者不会强行停止旧进程。`handoff` 会显示已读但尚未答复的问题编号，消息原文见 `team inbox ID --all`。
-2. 协调进程退出后，先核对是否还有成员运行。确认要继续整个任务后用 `team resume ID`。仍在运行的成员会阻止恢复。已落盘且派发编号一致的只读提问、互评和汇总结果可以取回，不必重复调用。写入、正式审查和本地验收中断后仍应检查现场。没有回执时，无法判断厂商是否计费。
+1. 先运行 `cross-ai team handoff ID`，再用 `cross-ai team status ID --wait 30` 判断原协调进程是否仍在运行。仍在运行时先用 `team pause ID` 等当前派单结束，再换岗。`handoff` 会显示已读但尚未答复的问题编号，消息原文见 `team inbox ID --all`。
+2. 协调进程退出后，先核对是否还有成员运行。确认要继续整个任务后用 `team resume ID`。本机仍在运行的普通成员会阻止恢复。Orca 成员按原派单重新连接，回执不明时先查证。已落盘且派发编号一致的只读提问、互评和汇总结果可以取回，不必重复调用。写入、正式审查和本地验收中断后仍应检查现场。没有回执时，无法判断厂商是否计费。
 3. 恢复写入前查看原工作目录。重新派发会先保留可安全复制的未提交草稿，备份位置见 `team handoff ID`。预检因敏感文件、越界或备份限制而拒绝时，不消耗新调用。用 `team status ID --json` 核对 `attempts` 中的 `dispatched`、`model`、`tokens` 和 `counted_tokens`。后者在缺少有效回执时可能采用估算。
 4. 启用 `--min-quota` 的任务遇到已过预计重置时间的旧读数时会等待。`quota --refresh` 重新读取记录，实际余额以新的厂商回执为准。
 5. 已主动查询的远端检查（CI）仍在排队、执行中或结果未知时，任务会暂停。用提示中的 `team ci` 命令再次核对同一提交。此期间 `resume` 无法代替远端确认。

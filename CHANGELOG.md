@@ -2,6 +2,9 @@
 
 ## 未发布 / Unreleased
 
+- 团队支持按项目配置分工、暂停派单和协调者换岗。并行开发可自动使用本机 Orca，按派单恢复任务，跨仓库验收并定向返工。
+- Add per-project teams, graceful pauses and lead rotation. Parallel edits can use local Orca, resume existing dispatches, verify across repositories and request targeted repairs.
+
 - 协调进程中断后可取回已落盘的只读答复。重试写入前会保护未提交草稿，返工按文件内容判重。区分未读和待回复，显示远端检查状态。过了预计重置时间后，额度下限需要新读数。后台补跑会先记录派发，避免中断后重复调用。
 - Recover persisted read-only replies after interruption, preserve eligible drafts before retrying edits and compare repaired file contents. Distinguish unanswered questions from unread messages, report remote checks, wait for current quota readings and record retries before dispatch.
 

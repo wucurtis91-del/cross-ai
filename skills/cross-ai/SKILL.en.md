@@ -1,6 +1,6 @@
 ---
 name: cross-ai
-description: Coordinate Claude Code, Codex and Antigravity. Ask a peer, review changes, transfer conversations, share project context, check quotas and compare rules, MCP servers or skills. Use team mode for explicit requests to split work, compare candidates or hold a council.
+description: Coordinate Claude Code, Codex and Antigravity. Ask peers, review, transfer chats, share context, check quotas and compare skills, rules and MCP. Rotate leads and organize handoffs, councils and parallel or multi-repository work with optional local Orca.
 ---
 
 # cross-ai
@@ -16,6 +16,14 @@ Run `cross-ai` or `python3 <skill folder>/scripts/cross_ai.py`. Use official cli
 | Explicitly coordinate tasks, run independent implementations, compare proposals or take over work | Read the [team guide](references/team.en.md) on demand. Stay within the user's authorization. |
 
 Check the configured `memory/INDEX.md` or an existing `~/AI-Shared/memory/INDEX.md`. Follow any explicit local path. State the scope if the index is unavailable.
+
+## Project roles and rotation
+
+1. Any client can lead, implement or review. Follow the user's current assignments first. For new teams the active client leads by default. Check `cross-ai team profile --cwd .`. If another client should lead, transfer the work there. A CLI label cannot start that conversation.
+2. Find existing work with `cross-ai team list --cwd .` and `cross-ai team handoff ID --json`. For an active scheduler, `team pause ID` drains current work. On the incoming client, review the assignments, run `team takeover ID --swap` and continue with `team resume ID` using the same ID and budget. Resupply trusted checks and `--write` for pending edits.
+3. For complex work, `team route 'goal'` offers an offline suggestion. Preview authorized collaboration with `team plan`. Independent parallel edits can select local Orca automatically. Dispatch each task once. See [rotation and Orca](references/orca.en.md) and the [team guide](references/team.en.md).
+
+## Boundaries
 
 - Handle simple requests yourself. Only activate paid peers for authorized work. Provide source material and constraints before revealing conclusions. Use `--file`, `--context`, and `--skill` as needed. Avoid sensitive inputs. Redaction of likely secrets only covers transmitted text. A client with file access can read originals.
 - Specify `--from claude|codex|agy` if host detection is unavailable. Never relay a second time at `CROSS_AI_DEPTH≥1`. Default to read-only. `ask --write` needs explicit delegation and one target. Never bypass approvals or publish unasked.

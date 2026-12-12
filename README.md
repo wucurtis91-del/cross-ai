@@ -9,6 +9,8 @@
 
 用 `cross-ai team plan` 离线预览分工。需要多方互评、并行开发或跨会话接手时，参阅[团队协作指南](skills/cross-ai/references/team.md)和[独立工作区与验收](docs/team-workspaces.md)。
 
+三家都能协调，支持按项目指定开发和复核成员。`cross-ai team route '目标'` 离线建议分工。独立并行写入可自动使用本机 Orca，详见[换岗与跨仓库协作](skills/cross-ai/references/orca.md)。
+
 ![cross-ai 演示：在 Codex 里改到一半，切到 Claude Code 发第一句话时，钩子自动附上 Codex 那边的交接卡和额度提醒；再看三家剩余额度，把对话整段转到 Codex](docs/demo/demo.zh.gif)
 
 <sub>动图里的终端输出是 cross-ai 真实运行出来的（[docs/demo/make_demo.py](docs/demo/make_demo.py) 用测试替身在临时目录里跑）；对话内容和额度数字是编的。</sub>

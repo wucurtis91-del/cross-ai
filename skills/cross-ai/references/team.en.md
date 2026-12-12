@@ -1,12 +1,12 @@
 # Working with cross-ai teams
 
-Use `cross-ai ask` for a single request. Use `team` when work needs owners, multiple candidates or a handoff. Examples use Codex as coordinator. Set `--from` to your actual client and choose other clients as peers.
+Claude Code, Codex and Antigravity can all lead. The active client coordinates new teams by default. Use `cross-ai ask` for one request. See [project preferences, handoffs and local Orca](orca.en.md).
 
 ## Start with a preview
 
 ```sh
-cross-ai team plan --from codex --to claude,agy 'Check error handling and identify missing tests'
-cross-ai team create --from codex --to claude,agy --max-calls 2 'Check error handling and identify missing tests'
+cross-ai team plan --from claude --to codex,agy 'Check error handling and identify missing tests'
+cross-ai team create --from claude --to codex,agy --max-calls 2 'Check error handling and identify missing tests'
 ```
 
 Both commands are offline. Only `create` saves the plan. Replace `ID` below with the ID from **create**. Check scope, materials and quota before starting. Calls use the accounts of the selected peers.
@@ -36,7 +36,7 @@ Defaults are `--parallel 2 --timeout 900 --seconds 3600` for concurrency, per-ca
 
 - `team send ID --to task1 'More context'` leaves a message for the next dispatch or inbox check. It cannot interrupt a response already in progress.
 - `team ask ID --sender task1 'Keep the old API?'` pauses for a decision. Use `team reply ID MESSAGE 'Keep it'` to answer. `team ack ID MESSAGE` only marks it read. If a new call needs additional budget, confirm it before `team resume ID --add-calls 1`.
-- `team resume ID --retry task2 --to claude --add-calls 1` explicitly retries a task and invalidates dependent checks. `team assign ID task1 --to agy` reassigns unstarted work. Reassign unfinished work owned by the incoming coordinator before `team takeover ID --from claude`.
+- `team resume ID --retry task2 --to claude --add-calls 1` explicitly retries a task and invalidates dependent checks. `team assign ID task1 --to agy` reassigns unstarted work. `team takeover ID --swap` moves the incoming lead’s unsent assignments to the outgoing lead while retaining live Orca dispatches.
 - `team cancel ID` requests cancellation. Save artifacts before `team cleanup ID` removes eligible clean worktrees after completion or cancellation. Local runs and messages default to `~/.cross-ai/teams/`. MCP tools `team_status` and `team_inbox` take `id` and never acknowledge messages.
 
 ## Parallel edits
@@ -64,8 +64,8 @@ For the same verified commit already on GitHub, run `team ci ID --revision FULL_
 
 ## Recover after an interruption
 
-1. Inspect `cross-ai team handoff ID` and `cross-ai team status ID --wait 30`. Changing the coordinator leaves the current scheduler running. Handoff lists unresolved questions even after acknowledgment. Use `team inbox ID --all` for the message text.
-2. Check for live workers before resuming the entire workflow with `team resume ID`. Live workers prevent recovery. A completed, persisted response for a matching read-only question, critique or synthesis can be recovered without another call. Inspect interrupted edits, formal reviews and verification steps separately. A missing receipt cannot establish whether the provider charged for a call.
+1. Inspect `cross-ai team handoff ID` and `cross-ai team status ID --wait 30`. Drain a live scheduler with `team pause ID` before changing leads. Handoff lists unresolved questions even after acknowledgment. Use `team inbox ID --all` for the message text.
+2. Check for live workers before resuming the entire workflow with `team resume ID`. Live relay workers prevent recovery. Orca reattaches to the original dispatch. Investigate missing receipts before retrying. A completed, persisted response for a matching read-only question, critique or synthesis can be recovered without another call. Inspect interrupted edits, formal reviews and verification steps separately. A missing receipt cannot establish whether the provider charged for a call.
 3. Inspect the original workspace before retrying edits. Dispatch first backs up eligible unfinished work. Find its path with `team handoff ID`. A preflight rejection due to sensitive data, scope or backup limits costs no new call. Inspect `dispatched`, `model`, `tokens` and `counted_tokens` in the `attempts` returned by `team status ID --json`. Counted tokens can include estimates when reported usage is unavailable.
 4. Runs with `--min-quota` wait for a fresh reading when a reset time passes. `quota --refresh` rereads available records. A new provider reading establishes the remaining balance.
 5. Once remote checks are requested, pending or unknown CI results block completion. Recheck the same revision with the suggested `team ci` command. Resuming alone cannot confirm a remote check.

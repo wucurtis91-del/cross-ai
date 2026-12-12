@@ -885,7 +885,7 @@ def _project_first(items, cwd):
 
 
 def _team_receipt(cwd, previous):
-    """A project-scoped ID and counters only. No agent output, no CLI, no scans."""
+    """A project-scoped receipt with fixed roles and counters. No agent output, CLI or scans."""
     current = _workspace_path(cwd)
     if current is None:
         return "", ""
@@ -910,7 +910,11 @@ def _team_receipt(cwd, previous):
             stamp = _input_hash(json.dumps(data, sort_keys=True))
             if previous == stamp:
                 return stamp, ""
-            text = (T("当前项目的团队任务（仅作背景）", "Team in this project (context only)") +
+            lead, backend = data.get("coordinator"), data.get("backend")
+            roles = T(" · 协调者 ", " · Lead ") + lead if lead in ("claude", "codex", "agy") else ""
+            if backend in ("orca", "relay"):
+                roles += " · " + backend
+            text = (T("当前项目的团队任务（仅作背景）", "Team in this project (context only)") + roles +
                     f" · {data['status']} · {data['completed']}/{data['total']} · " +
                     T("未读 ", "unread ") + str(data["unread"]) + f" · cross-ai team handoff {data['id']}")
             return stamp, text

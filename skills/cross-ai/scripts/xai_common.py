@@ -273,10 +273,26 @@ def need(name):
     return exe
 
 
+def in_orca_assignment():
+    """An Orca-launched worker may not inherit CROSS_AI_DEPTH from its local scheduler."""
+    try:
+        root = data_dir().resolve() / "teams"
+        parts = Path.cwd().resolve().relative_to(root).parts
+    except (ValueError, OSError):
+        return False
+    if len(parts) < 3 or parts[1] != "workspaces" or not re.fullmatch(r"t-[0-9a-f]{14}", parts[0]):
+        return False
+    state = read_json(root / parts[0] / "run.json")
+    return (isinstance(state, dict) and state.get("backend") == "orca"
+            and any(t.get("id") == parts[2] and t.get("kind") == "write" for t in state.get("tasks", [])))
+
+
 def detect_host():
     """当前跑在哪一家里面：claude / codex / agy，看不出来返回 None。"""
     if os.environ.get("CLAUDECODE") or os.environ.get("CLAUDE_CODE_ENTRYPOINT"):
         return "claude"
+    if os.environ.get("ANTIGRAVITY_SESSION") or os.environ.get("ANTIGRAVITY_SESSION_ID"):
+        return "agy"
     if any(k.startswith("CODEX_") and k not in ("CODEX_HOME",) for k in os.environ):
         return "codex"
     if any(k.startswith("ANTIGRAVITY_") for k in os.environ):

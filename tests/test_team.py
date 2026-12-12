@@ -25,7 +25,7 @@ class TeamCase(unittest.TestCase):
         self.log = self.home / "log"
         self.env = dict(HOME=str(self.home), CROSS_AI_HOME=str(self.data), CODEX_HOME=str(self.home / ".codex"),
                         PATH=os.pathsep.join(map(str, (FAKES, Path(sys.executable).parent, "/usr/bin", "/bin"))),
-                        FAKE_PROMPTS=str(self.log), LANG="en_US.UTF-8", GIT_CONFIG_NOSYSTEM="1")
+                        CROSS_AI_ORCA="off", FAKE_PROMPTS=str(self.log), LANG="en_US.UTF-8", GIT_CONFIG_NOSYSTEM="1")
 
     def call(self, *args, code=0, env=None, stdin=None, cwd=None):
         p = subprocess.run([sys.executable, str(SCRIPT), "team", *args, "--json"], env=dict(self.env, **(env or {})),
@@ -382,6 +382,13 @@ print(json.dumps(dict(status='SUCCESS',response=text,result=text,is_error=False,
         match = hook(self.project)
         self.assertIn(run, match)
         self.assertNotIn("private sentence", match)
+        self.assertNotIn(run, hook(self.project))
+        self.call("takeover", run, "--from", "claude", "--swap")
+        change = hook(self.project)
+        self.assertIn(run, change)
+        self.assertIn("claude", change)
+        self.assertIn("relay", change)
+        self.assertNotIn("private sentence", change)
         self.assertNotIn(run, hook(self.project))
 
     def test_interrupted_dispatch_needs_explicit_recovery_and_read_only_status_preserves_history(self):

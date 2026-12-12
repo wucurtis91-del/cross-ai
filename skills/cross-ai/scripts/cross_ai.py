@@ -150,7 +150,7 @@ def parse_targets(value, host):
 
 
 def guard_depth():
-    if int(os.environ.get(DEPTH_ENV) or 0) >= 1:
+    if int(os.environ.get(DEPTH_ENV) or 0) >= 1 or xc.in_orca_assignment():
         die(T("你本身就是被 cross-ai 调用的一方，不能再转调别家。直接自己回答。",
               "You were called through cross-ai, so you cannot call another app. Answer it yourself."))
 

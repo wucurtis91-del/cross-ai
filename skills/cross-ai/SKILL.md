@@ -1,6 +1,6 @@
 ---
 name: cross-ai
-description: Claude Code、Codex、Antigravity 互相提问、审查、转移对话和共享记忆，按用户要求组队分工、圆桌讨论、并行修改和交接任务。也用于查看额度、对照技能、规则和 MCP。普通问题不用启动其他模型。
+description: Claude Code、Codex、Antigravity 互相提问、审查、转移对话和共享记忆。按项目分工、轮换协调者、接手任务、圆桌讨论、并行开发与跨仓库验收，可自动选用本机 Orca。也用于查看额度、对照技能、规则和 MCP。普通问题不用启动其他模型。
 ---
 
 # cross-ai
@@ -18,6 +18,12 @@ description: Claude Code、Codex、Antigravity 互相提问、审查、转移对
 | 明确要分工、并行开发、候选竞选、圆桌评审、重试或任务接管 | 先读 [团队流程](references/team.md)。只在用户授权的范围内执行。 |
 
 共享记忆先查配置目录的 `memory/INDEX.md`，或已有的 `~/AI-Shared/memory/INDEX.md`。本机全局说明有指定路径时以它为准。找不到索引应说明核对范围。接手和收尾即便没有钩子也要查两处规则。
+
+## 按项目分工与换岗
+
+1. 三家都能协调、实现或复核。优先遵守用户本次指定的分工。新任务默认由当前客户端协调，用 `cross-ai team profile --cwd .` 查看本项目偏好。点名其他协调者时，在对应客户端接手，不能靠参数冒充对方执行。
+2. 接续工作先用 `cross-ai team list --cwd .` 和 `cross-ai team handoff ID --json`。换岗前用 `team pause ID` 让运行中的队伍完成当前派单。新协调者核对后用 `team takeover ID --swap` 和 `team resume ID`。继续写入时重新核对、提供 `--write` 和各项目检查命令。保留原编号、成果和预算。
+3. 简单事项自行完成。第二意见用 `ask`，独立审查用 `review`。复杂任务可用 `team route '目标'` 离线判断。分工已获授权时用 `team plan` 预览，独立并行写入和跨仓库开发可自动选用 Orca，无需用户点名。同一任务只派一次。参阅[协调与 Orca](references/orca.md)和[团队流程](references/team.md)。
 
 ## 调用边界
 

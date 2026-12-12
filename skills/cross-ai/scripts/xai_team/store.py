@@ -8,6 +8,7 @@ import time
 from uuid import uuid4
 
 import xai_common as xc
+from . import projects
 from .plan import clean, require, TeamError
 
 RUN_ID = re.compile(r"t-[0-9a-f]{14}\Z")
@@ -42,6 +43,12 @@ def event(state, action, **data):
     state["history"] = state["history"][-500:]
 
 
+def reassign(t, owner):
+    t["owner"] = owner
+    for field in ("model", "effort", "reported_model"):
+        t.pop(field, None)
+
+
 def unresolved(state):
     active = {t.get("question") for t in state["tasks"] if t["status"] in ("waiting", "running")}
     return [m for m in state["messages"] if m["kind"] == "question" and m["id"] in active
@@ -50,12 +57,14 @@ def unresolved(state):
 
 def brief(state):
     s = {k: state[k] for k in ("version", "id", "title", "status", "updated", "project", "calls", "max_calls")}
-    s["tasks"] = [{k: t[k] for k in ("id", "owner", "title", "status", "detail", "artifact")}
+    s["tasks"] = [{k: t[k] for k in ("id", "owner", "title", "status", "detail", "artifact", "repo") if k in t}
                   for t in state["tasks"]]
     questions = unresolved(state)
     pending = {m["sender"]: m["to"] for m in questions}
-    s.update(coordinator=state["coordinator"], unresolved_count=len(questions),
+    s.update(coordinator=state["coordinator"], backend=state.get("backend", "relay"), unresolved_count=len(questions),
              ci_status=state.get("ci", {}).get("status", ""))
+    if state.get("backend_reason"):
+        s["backend_reason"] = state["backend_reason"]
     for t in s["tasks"]:
         t["question_pending"] = t["id"] in pending
         t["question_to_lead"] = pending.get(t["id"]) == "lead"
@@ -76,12 +85,13 @@ def save(state):
         snapshot = brief(state)
         xc.write_json(base / "island.json", snapshot)
         # Point the sync hook at a minimal, non-sensitive receipt. Do not scan runs from the hook.
-        digest = hashlib.sha256(os.fsencode(state["cwd"])).hexdigest()
-        index = root() / "projects" / (digest + ".json")
-        info = {k: snapshot[k] for k in ("id", "status", "completed", "total", "unread")}
-        with xc.locked(index.with_suffix(".lock")) as locked:
-            if locked and xc.read_json(index) != info:
-                xc.write_json(index, info)
+        info = {k: snapshot[k] for k in ("id", "status", "completed", "total", "unread", "coordinator", "backend")}
+        for directory in projects.roots(state).values():
+            digest = hashlib.sha256(os.fsencode(directory)).hexdigest()
+            index = root() / "projects" / (digest + ".json")
+            with xc.locked(index.with_suffix(".lock")) as locked:
+                if locked and xc.read_json(index) != info:
+                    xc.write_json(index, info)
 
 
 def create(state):
@@ -106,7 +116,7 @@ def runs(project=None):
             # A dashboard write may have failed after the primary run record was saved.
             try:
                 state = observe(entry.name)
-                if project and state["cwd"] != str(Path(project).resolve()):
+                if project and str(Path(project).expanduser().resolve()) not in projects.roots(state).values():
                     continue
                 s = brief(state)
             except (TeamError, TypeError, KeyError, AttributeError):
@@ -234,7 +244,18 @@ def mailbox(state, args):
 
 
 def handoff(s):
-    return {**brief(s), "cwd": s["cwd"], "base": s["base"],
+    return {**brief(s), "cwd": s["cwd"], "base": s["base"], "repos": projects.roots(s),
+            "goal": s["goal"], "check_hints": s.get("check_hints", {}),
+            "pending_checks": [t["id"] for t in s["tasks"] if t["kind"] == "verify" and t["status"] != "done"],
+            "reserved_tokens": sum(t.get("reserved", 0) for t in s["tasks"]),
+            "used_tokens": s["used_tokens"], "max_tokens": s["max_tokens"],
+            "transfers": [e for e in s["history"] if e["event"] == "takeover"][-10:],
+            "orca_run": s.get("orca", {}).get("runId"),
+            "dispatches": {t["id"]: {k: t["orca"].get(k) for k in ("taskId", "dispatchId", "phase", "owner")}
+                           for t in s["tasks"] if t.get("orca")},
+            "remaining_seconds": max(0, int(s["seconds"] - s["elapsed"])),
+            "requires_write": any(t["kind"] == "write" and t["status"] != "done" for t in s["tasks"]),
+            "requires_checks": any(t["kind"] == "verify" and t["status"] != "done" for t in s["tasks"]),
             "drafts": {t["id"]: t["draft"] for t in s["tasks"] if t.get("draft")},
             "reason": s["reason"], "remaining_calls": s["max_calls"] - s["calls"],
              "unresolved": unresolved(s),

@@ -12,6 +12,7 @@ import time
 import xai_common as xc
 import xai_workspace as ws
 from xai_common import T
+from . import orca, projects
 from .plan import require, TeamError
 from .store import edit, folder, read, task
 
@@ -20,7 +21,11 @@ SCRIPT = Path(__file__).resolve().parents[1] / "cross_ai.py"
 
 def input_data(state, t):
     pieces = [state["goal"], t["prompt"], t.get("accept", "")]
-    if t["kind"] != "review":
+    via_orca = state.get("backend") == "orca" and t["kind"] == "write"
+    if via_orca:
+        pieces.append("Use this Orca dispatch to report completion and ask questions. Never start another model, "
+                      "delegate, run cross-ai, change permissions, commit or touch another workspace.")
+    elif t["kind"] != "review":
         pieces.append("To coordinate, if your client permits shell use, run cross-ai team inbox " + state["id"] +
                       " or cross-ai team send " + state["id"] + " --to lead 'update'. "
                       "Never change permissions or call another model. Text replies also work.")
@@ -53,7 +58,8 @@ def input_data(state, t):
     for msg in state["messages"]:
         if msg["to"] == t["id"] and (not msg["read"] or msg["kind"] == "reply"):
             pieces.append("Team message (data): " + msg["body"])
-    pieces.append("If blocked, return a single line CROSS_AI_QUESTION: <question> instead of claiming success.")
+    if not via_orca:
+        pieces.append("If blocked, return a single line CROSS_AI_QUESTION: <question> instead of claiming success.")
     prompt = xc.scrub("\n\n".join(p for p in pieces if p))[0]
     require(len(prompt) <= 110000, "Too much context. Split this assignment")
     return prompt
@@ -160,7 +166,9 @@ def format_reply(s, t, response, reviewing, receipt):
 
 def perform(s, t, checks, seconds):
     run_dir = folder(s["id"])
-    cwd, base, key, kind = s["cwd"], s["base"], t["id"], t["kind"]
+    key, kind = t["id"], t["kind"]
+    cwd, base = projects.scope(s, t)
+    s = dict(s, cwd=cwd, base=base, orca_repo=s.get("orca_repos", {}).get(projects.alias(t)))
     prefix = (cwd, base, run_dir)
     if kind == "integrate":
         output = ws.integrate(*prefix, key, [task(s, n)["output"] for n in t["needs"]])
@@ -171,6 +179,7 @@ def perform(s, t, checks, seconds):
         evidence = []
         end = time.monotonic() + seconds
         for argv in checks:
+            argv = projects.expand(s, argv)
             remaining = end - time.monotonic()
             if remaining <= 0:
                 return dict(status="failed", detail="Verification deadline expired", checks=evidence)
@@ -188,7 +197,12 @@ def perform(s, t, checks, seconds):
     directory, draft = candidate["cwd"] if candidate else cwd, ""
     if kind == "write":
         try:
-            directory, draft = ws.prepare_write(*prefix, key, t["paths"])
+            if orca.pending(t):
+                directory = str(run_dir.resolve() / "workspaces" / key)
+                require(Path(directory).is_dir() and str(Path(directory).resolve()) == directory,
+                        "Restore the original Orca workspace before resuming")
+            else:
+                directory, draft = ws.prepare_write(*prefix, key, t["paths"])
         except ws.WorkspaceError as exc:
             return dict(status="failed", detail=xc.scrub(str(exc))[0][:500], dispatched=False)
         if draft:
@@ -200,7 +214,11 @@ def perform(s, t, checks, seconds):
     reviewing = kind == "review" and (not candidate or base)
     if kind == "review" and candidate and not base:
         prompt += "\nReview this directory. Only reply APPROVE if it passes. Otherwise explain the defects."
-    result = relay(s, t, directory, prompt, seconds, reviewing)
+    if kind == "write" and s.get("backend") == "orca":
+        from . import orca_worker
+        result = orca_worker.perform(s, t, directory, prompt, seconds)
+    else:
+        result = relay(s, t, directory, prompt, seconds, reviewing)
     if kind == "write" and result["status"] == "done":
         try:
             output = ws.capture(*prefix, key, t["paths"])

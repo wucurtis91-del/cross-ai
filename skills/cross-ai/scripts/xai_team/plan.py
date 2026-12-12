@@ -33,13 +33,13 @@ def job(key, owner, kind, title, prompt="", needs=(), **extras):
                 attempts=[], **extras)
 
 
-def custom(tasks, coordinator):
+def custom(tasks, coordinator, repos=("main",)):
     require(isinstance(tasks, list) and 1 <= len(tasks) <= 40, "Expected 1–40 tasks")
     result = []
     ids = set()
     for item in tasks:
         require(isinstance(item, dict) and not set(item).difference(
-            {"id", "title", "owner", "prompt", "needs", "kind", "paths", "model", "effort", "accept"}),
+            {"id", "title", "owner", "prompt", "needs", "kind", "paths", "model", "effort", "accept", "repo"}),
             "Unknown task field. Never put commands in a plan")
         key = item.get("id", "")
         require(isinstance(key, str) and ID.fullmatch(key) and key != "lead" and key not in ids,
@@ -55,6 +55,10 @@ def custom(tasks, coordinator):
         require(isinstance(needs, list) and all(isinstance(n, str) for n in needs) and
                 len(set(needs)) == len(needs), "Invalid dependencies")
         task = job(key, owner, kind, clean(item.get("title", key), 150), clean(item.get("prompt", "")), needs)
+        repo = item.get("repo", "main")
+        require(isinstance(repo, str) and repo in repos, "Bind each repository with --repo NAME=PATH")
+        if repo != "main":
+            task["repo"] = repo
         for field in ("model", "effort", "accept"):
             if field in item:
                 task[field] = clean(item[field], 1000 if field == "accept" else 120)
@@ -68,10 +72,11 @@ def custom(tasks, coordinator):
                     and "\0" not in p and ":" not in p, "Use relative paths inside the task workspace")
         task["paths"] = paths
         result.append(task)
-    scopes = {}
+    by_project = {}
     for t in result:
         if t["kind"] != "write":
             continue
+        scopes = by_project.setdefault(t.get("repo", "main"), {})
         for pattern in t["paths"]:
             normalized = pattern.casefold().replace("//", "/")
             if normalized.endswith("/"):
@@ -133,8 +138,12 @@ def template(mode, goal, owners):
     return out
 
 
-def assemble(tasks, mode, reviewer):
+def assemble(tasks, mode, reviewer, repos=("main",)):
+    from . import projects
     writers = [t["id"] for t in tasks if t["kind"] == "write"]
+    if len(repos) > 1:
+        require({projects.alias(t) for t in tasks if t["kind"] == "write"} == set(repos),
+                "Give every bound repository a writer")
     if not writers:
         require(not reviewer, "--reviewer requires a write task")
         return
@@ -144,17 +153,24 @@ def assemble(tasks, mode, reviewer):
             extra.append(job("verify-" + key, "local", "verify", T("验证", "Verify") + " " + key, needs=[key]))
         extra.append(job("select", "local", "select", T("选择方案", "Choose candidate"),
                          needs=[t["id"] for t in extra]))
-        version = "select"
+        versions = {"main": "select"}
     else:
-        extra += [job("bundle", "local", "integrate", T("合并候选", "Integrate"), needs=writers),
-                  job("verify", "local", "verify", T("验收测试", "Verify"), needs=["bundle"])]
-        version = "verify"
+        bundles = {key: "bundle" + projects.suffix(key) for key in repos}
+        versions = {key: "verify" + projects.suffix(key) for key in repos}
+        for key in repos:
+            ids = [t["id"] for t in tasks if t["kind"] == "write" and projects.alias(t) == key]
+            extra.append(job(bundles[key], "local", "integrate", T("合并候选", "Integrate"), needs=ids, repo=key))
+        for key in repos:
+            # Cross-project checks wait for every bundle. Any repair invalidates every joint check.
+            deps = [bundles[key]] + [v for k, v in bundles.items() if k != key]
+            extra.append(job(versions[key], "local", "verify", T("验收测试", "Verify"), needs=deps, repo=key))
     for review in (t for t in tasks if t["kind"] == "review"):
-        review["needs"].append(version)
-        review["candidate"] = version
+        review["needs"].extend(versions.values())
+        review["candidate"] = versions[projects.alias(review)]
     if reviewer:
-        extra.append(job("inspect", reviewer, "review", T("复核候选", "Review candidate"),
-                         needs=[version], candidate=version))
+        for key in repos:
+            extra.append(job("inspect" + projects.suffix(key), reviewer, "review", T("复核候选", "Review candidate"),
+                             needs=versions.values(), candidate=versions[key], repo=key))
     require(not set(t["id"] for t in tasks).intersection(t["id"] for t in extra), "Reserved task id")
     tasks.extend(extra)
     # A writer cannot depend on a final review of its own output.
@@ -167,11 +183,11 @@ def assemble(tasks, mode, reviewer):
 
 
 def plan(args):
-    coordinator = args.host or xc.detect_host()
-    require(coordinator in VENDORS, "Choose the coordinator with --from claude|codex|agy")
-    require(not args.reviewer or args.reviewer in VENDORS and args.reviewer != coordinator, "Invalid reviewer")
-    cwd = Path(args.cwd or ".").expanduser().resolve()
-    require(cwd.is_dir(), "Project folder does not exist")
+    from . import projects, routing
+    directory, coordinator, owners, policy, reviewer = routing.settings(args)
+    cwd = Path(directory)
+    repos = projects.bindings(args, cwd)
+    require(not reviewer or reviewer in VENDORS and reviewer != coordinator, "Invalid reviewer")
     mode = args.mode
     if args.file:
         import json
@@ -179,15 +195,17 @@ def plan(args):
         data = json.loads(Path(args.file).read_text(encoding="utf-8"))
         require(isinstance(data, dict) and set(data) <= {"goal", "tasks"}, "Expected goal and tasks")
         goal, mode = clean(data.get("goal")), "custom"
-        tasks = custom(data.get("tasks"), coordinator)
+        tasks = custom(data.get("tasks"), coordinator, repos)
     else:
         goal = clean(args.goal or "")
-        owners = [s.strip() for s in args.to.split(",")] if args.to else [v for v in VENDORS if v != coordinator]
         require(1 <= len(owners) <= 6 and all(v in VENDORS and v != coordinator for v in owners),
                 "Choose 1–6 peer roles, without self calls")
         tasks = template(mode, goal, owners)
     require(goal, "Give the team a goal")
-    assemble(tasks, mode, args.reviewer)
+    assemble(tasks, mode, reviewer, repos)
+    writers = routing.parallel_writers(tasks)
+    require(policy != "orca" or writers or args.backend is None, "Orca needs a write task")
+    selected = routing.backend(policy, writers, args.parallel)
     owners = [t for t in tasks if t["kind"] not in LOCAL]
     est = sum(xc.estimate_cost(t["owner"], len(goal) + len(t["prompt"])) for t in owners)
     calls = args.max_calls if args.max_calls is not None else len(owners)
@@ -196,6 +214,7 @@ def plan(args):
             and 0 <= args.max_tokens <= 100000000 and 0 <= args.min_quota <= 100, "Invalid budget")
     return dict(version=1, id="t-" + uuid4().hex[:14], title=goal[:72], goal=goal, mode=mode,
                 coordinator=coordinator, cwd=str(cwd), project=clean(cwd.name), tasks=tasks, status="planned",
+                backend=selected, backend_policy=policy, repos=repos,
                 max_calls=calls, calls=0, max_tokens=args.max_tokens, estimate=est, min_quota=args.min_quota,
                 used_tokens=0, parallel=args.parallel, seconds=args.seconds, timeout=args.timeout, retries=args.retries,
                 fix_rounds=args.fix_rounds, fixes=0, elapsed=0, messages=[], history=[], reason="", base=None)
