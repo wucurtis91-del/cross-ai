@@ -202,6 +202,26 @@ print(json.dumps(dict(status='SUCCESS',response=text,result=text,is_error=False,
             self.assertEqual(s["status"], "blocked")
             self.assertEqual(self.trace(), [])
 
+    def test_budget_waits_for_a_fresh_reading_after_reset(self):
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone.utc)
+        path = self.data / "quota" / "claude.json"
+        path.parent.mkdir(parents=True)
+        usage = {"fetched_at": (now - timedelta(seconds=30)).isoformat(),
+                 "windows": [{"name": "5h", "remaining_percent": 1,
+                              "resets_at_iso": (now - timedelta(seconds=5)).isoformat()},
+                             {"name": "weekly", "remaining_percent": 80}]}
+        path.write_text(json.dumps(usage))
+        run = self.create("--to", "claude", "--min-quota", "20", "demo")
+        first = self.call("run", run, code=1)
+        self.assertEqual((first["calls"], first["status"]), (0, "blocked"))
+        self.assertEqual(self.trace(), [])
+        usage.update(fetched_at=now.isoformat())
+        usage["windows"][0].update(remaining_percent=93, resets_at_iso=(now + timedelta(hours=5)).isoformat())
+        path.write_text(json.dumps(usage))
+        self.assertEqual(self.call("resume", run)["status"], "done")
+        self.assertEqual(len(self.trace()), 1)
+
     def test_asks_suspend_only_originating_worker(self):
         run = self.create("--max-calls", "3", "feature")
         s = self.call("run", run, env={"ASK": "task1"}, code=1)
@@ -492,3 +512,267 @@ print(json.dumps(dict(status='SUCCESS',response=text,result=text,is_error=False,
         self.assertFalse(self.trace())
         self.call("takeover",run,"--from","claude")
         self.assertEqual(self.call("resume",run,env={"CLAUDECODE":"1"})["status"],"done")
+
+    def test_pending_and_unknown_remote_checks_cannot_be_called_verified(self):
+        self.git()
+        run = self.create("--mode", "build", "--to", "agy", "ship")
+        done = self.call("run", run, "--write", "--check", "true")
+        sha = done["tasks"][-1]["verified"]
+        fake = self.bin / "gh"
+        for step, conclusion, expected in [("in_progress", None, "pending"),
+                                            ("completed", "neutral", "unknown"),
+                                            ("completed", "success", "passed")]:
+            checks = {"total_count": 1, "check_runs": [dict(id=9, head_sha=sha, name="build",
+                                                            status=step, conclusion=conclusion)]}
+            fake.write_text("#!/usr/bin/env python3\nprint(" + repr(json.dumps(checks)) + ")\n")
+            fake.chmod(0o700)
+            passed = expected == "passed"
+            status = self.call("ci", run, "--revision", sha, code=0 if passed else 1)
+            self.assertEqual(status["status"], "done" if passed else "blocked")
+            self.assertEqual(status["verdict"], "verified" if passed else "incomplete")
+            snap = json.loads((self.data / "teams" / run / "island.json").read_text())
+            self.assertEqual(snap["ci_status"], expected)
+            self.assertEqual(self.call("handoff", run)["ci_status"], expected)
+            if not passed:
+                self.call("resume", run, code=2)
+                self.assertIn(sha, self.call("status", run)["reason"])
+        self.assertEqual(len(self.trace()), 1)
+
+    def test_unanswered_questions_survive_ack_and_multiple_replies(self):
+        run = self.create("check")
+        msg1 = self.call("ask", run, "--sender", "task1", "Ready?")
+        msg2 = self.call("ask", run, "--sender", "task2", "Ports?")
+        self.call("ack", run, msg1["id"])
+        snapshot = self.data / "teams" / run / "island.json"
+        info = json.loads(snapshot.read_text())
+        self.assertEqual(info["unread"], 1)
+        self.assertEqual(info.get("unresolved_count"), 2)
+        self.assertTrue(info["tasks"][0]["question_pending"])
+        self.call("reply", run, msg2["id"], "9090")
+        self.assertEqual(self.call("status", run, "--brief")["unresolved_count"], 1)
+        view = self.cli_text("handoff", run)
+        self.assertIn(msg1["id"], view)
+        self.assertNotIn(msg2["id"], view)
+        self.call("reply", run, msg1["id"], "yes")
+        self.assertEqual(json.loads(snapshot.read_text())["unresolved_count"], 0)
+
+    def cli_text(self, *argv):
+        return subprocess.check_output([sys.executable, str(SCRIPT), "team", *argv],
+                                       env=self.env, cwd=self.project, text=True)
+
+    def test_preview_has_no_reusable_id_and_brief_has_verdict_and_owner(self):
+        self.assertNotRegex(self.cli_text("plan", "--from", "codex", "plan"), r"t-[0-9a-f]{14}")
+        run = self.create("--to", "agy", "check")
+        self.call("run", run)
+        self.call("send", run, "--sender", "task1", "Check the attached report")
+        summary = self.cli_text("status", run, "--brief")
+        self.assertIn("codex", summary)
+        self.assertIn("delivered", summary)
+        self.assertIn("1/1", summary)
+        self.assertIn("1 未读", summary)
+        self.assertIn("delivered", self.cli_text("list"))
+        self.assertNotIn("Check the attached report", summary)
+
+    def test_interrupted_status_and_list_agree_without_writing_on_read(self):
+        run = self.create("--to", "agy", "job")
+        folder = self.data / "teams" / run
+        for f in ("island.json", "run.json"):
+            path = folder / f
+            state = json.loads(path.read_text())
+            state.update(status="running", pid=0)
+            path.write_text(json.dumps(state))
+        snapshots = [p.read_bytes() for p in (folder / "island.json", folder / "run.json")]
+        self.assertEqual(self.call("list")["runs"][0]["status"], "interrupted")
+        self.assertEqual(self.call("handoff", run)["status"], "interrupted")
+        self.assertEqual(snapshots, [p.read_bytes() for p in (folder / "island.json", folder / "run.json")])
+
+
+    def test_retry_preserves_interrupted_draft_and_does_not_rerun_the_other_writer(self):
+        self.git()
+        fake = self.bin / "claude"
+        fake.write_text(fake.read_text().replace("if os.getenv('ASK') == key:", """if os.getenv('DRAFT'):
+    Path(key + '.txt').write_text('original interrupted draft')
+    sys.exit(1)
+if os.getenv('ASK') == key:"""))
+        run = self.create("--mode", "build", "--max-calls", "3", "split")
+        first = self.call("run", run, "--write", "--check", "true", code=1, env={"DRAFT": "1"})
+        self.assertEqual(first["tasks"][0]["status"], "failed")
+        fixed = self.call("resume", run, "--retry", "task1", "--write", "--check", "true")
+        t = fixed["tasks"][0]
+        self.assertTrue(t.get("draft"))
+        self.assertEqual(t["draft"], t["attempts"][-1]["draft"])
+        self.assertEqual((Path(t["draft"]) / "files/task1.txt").read_text(), "original interrupted draft")
+        self.assertEqual(first["tasks"][1]["output"], fixed["tasks"][1]["output"])
+        self.assertFalse((self.project / "task1.txt").exists())
+        self.assertIn(t["draft"], self.cli_text("handoff", run))
+
+    def test_repair_compares_content_after_an_empty_commit(self):
+        self.git()
+        fake = self.bin / "agy"
+        fake.write_text(fake.read_text().replace("if os.getenv('ASK') == key:", """if 'FIX_REQUEST' in prompt:
+    import subprocess
+    subprocess.run(['git', '-c', 'user.email=t@example.invalid', '-c', 'user.name=Test',
+                    'commit', '--allow-empty', '-qm', 'retry'], check=True)
+    text='Retried'
+elif os.getenv('ASK') == key:"""))
+        run = self.create("--mode", "build", "--to", "agy", "--fix-rounds", "2", "--max-calls", "3", "fix")
+        state = self.call("run", run, "--write", "--check", "false", code=1)
+        self.assertEqual(state["calls"], 2)
+        self.assertEqual(state["tasks"][0]["status"], "failed")
+        self.assertEqual(state["tasks"][0]["attempts"][-1]["tokens"], 16)
+
+    def test_retry_after_a_failed_fix_keeps_the_original_evidence(self):
+        self.git()
+        run = self.create("--mode", "build", "--to", "agy", "--fix-rounds", "1", "--max-calls", "3", "fix")
+        check = "python3 -c 'assert \"fixed\" in open(\"task1.txt\").read(), \"reason-for-repair\"'"
+        first = self.call("run", run, "--write", "--check", check, code=1, env={"SAME": "1"})
+        self.assertEqual(first["tasks"][0]["status"], "failed")
+        fixed = self.call("resume", run, "--retry", "task1", "--write", "--check", check)
+        self.assertIn("reason-for-repair", self.trace()[-1][2])
+        self.assertEqual(fixed["verdict"], "verified")
+        self.assertEqual(len(self.trace()), 3)
+
+
+    def test_rejected_write_preparation_never_consumes_a_model_reservation(self):
+        self.git()
+        run = self.create("--mode", "build", "--to", "agy", "--max-calls", "2", "make")
+        first = self.call("run", run, "--write", "--check", "true", code=1, env={"FAIL": "task1"})
+        cwd = Path(self.trace()[0][1])
+        (cwd / ".env").write_text("private")
+        refused = self.call("resume", run, "--retry", "task1", "--write", "--check", "true", code=1)
+        self.assertEqual(len(self.trace()), 1)
+        self.assertEqual(refused["calls"], first["calls"])
+        self.assertEqual(refused["used_tokens"], first["used_tokens"])
+        self.assertFalse(refused["tasks"][0]["attempts"][-1]["dispatched"])
+        (cwd / ".env").unlink()
+        fixed = self.call("resume", run, "--retry", "task1", "--write", "--check", "true")
+        self.assertEqual((fixed["calls"], fixed["verdict"]), (2, "verified"))
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX coordinator process termination")
+    def test_paid_read_only_reply_survives_coordinator_exit_without_replay(self):
+        run = self.create("--to", "agy", "deliver an answer")
+        fake = self.bin / "agy"
+        fake.write_text(fake.read_text().replace("if os.getenv('ASK') == key:", """for tick in range(250):
+    if (Path.home()/'release').exists(): break
+    time.sleep(.02)
+if os.getenv('ASK') == key:"""))
+        p = subprocess.Popen([sys.executable, str(SCRIPT), "team", "run", run],
+                             env=self.env, cwd=self.project, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(150):
+                if self.trace():
+                    break
+                time.sleep(.04)
+            self.assertEqual(len(self.trace()), 1)
+        finally:
+            p.terminate()
+            p.wait(timeout=5)
+            (self.home / "release").touch()
+        self.assertEqual(self.call("status", run)["status"], "interrupted")
+        for _ in range(60):
+            p = subprocess.run([sys.executable, str(SCRIPT), "team", "resume", run, "--json"],
+                               env=self.env, cwd=self.project, capture_output=True, text=True, timeout=10)
+            if p.returncode != 2:
+                break
+            time.sleep(.05)
+        self.assertEqual(p.returncode, 0, p.stderr or p.stdout[:400])
+        state = json.loads(p.stdout)
+        self.assertEqual((state["calls"], state["status"], state["used_tokens"]), (1, "done", 16))
+        self.assertEqual(len(self.trace()), 1)
+        self.assertEqual(Path(state["tasks"][0]["artifact"]).read_text().strip(), "answer-task1")
+        self.assertTrue(state["tasks"][0]["attempts"][0]["recovered"])
+        self.assertFalse(state["tasks"][0].get("pending_reply"))
+
+    def test_default_model_label_is_never_passed_as_a_model_on_resume(self):
+        fake = self.bin / "agy"
+        fake.write_text(fake.read_text().replace("if os.getenv('ASK') == key:", """if '--model' in sys.argv:
+    sys.exit(9)
+if os.getenv('ASK') == key:"""))
+        run = self.create("--to", "agy", "--max-calls", "2", "question")
+        first = self.call("run", run, env={"ASK": "task1"}, code=1)
+        self.call("reply", run, first["tasks"][0]["question"], "continue")
+        done = self.call("resume", run)
+        self.assertEqual((done["calls"], done["status"]), (2, "done"))
+        self.assertTrue(done["tasks"][0]["attempts"][0].get("model"))
+
+    def test_reported_models_cannot_replace_the_selected_model_on_repair(self):
+        fake = self.bin / "claude"
+        code = fake.read_text().replace("if os.getenv('ASK') == key:", """if '--model' not in sys.argv or sys.argv[sys.argv.index('--model')+1] != 'preferred-model':
+    sys.exit(9)
+if os.getenv('ASK') == key:""")
+        fake.write_text(code.replace("dict(status='SUCCESS'", "dict(modelUsage={'engine-v1':{},'engine-v2':{}},status='SUCCESS'"))
+        run = self.graph([{"id": "editor", "owner": "claude", "kind": "write", "model": "preferred-model"}],
+                         "--fix-rounds", "1", "--max-calls", "2")["id"]
+        check = "python3 -c 'assert \"fixed\" in open(\"editor.txt\").read()'"
+        done = self.call("run", run, "--write", "--check", check)
+        self.assertEqual(done["tasks"][0]["model"], "preferred-model")
+        self.assertEqual(done["tasks"][0]["attempts"][1]["model"], "engine-v1,engine-v2")
+        self.assertEqual(done["verdict"], "verified")
+
+    def test_task_cannot_use_the_coordinator_mailbox_as_its_identity(self):
+        self.graph([{"id": "lead", "owner": "agy"}], code=2)
+        self.assertFalse((self.data / "teams").exists())
+
+    def test_an_explicit_default_model_remains_a_user_setting_when_retried(self):
+        fake = self.bin / "agy"
+        fake.write_text(fake.read_text().replace("if os.getenv('ASK') == key:", """if '--model' not in sys.argv or sys.argv[sys.argv.index('--model')+1] != 'default':
+    sys.exit(9)
+if os.getenv('ASK') == key:"""))
+        run = self.graph([{"id":"a", "owner":"agy", "model":"default"}], "--max-calls", "2")["id"]
+        first = self.call("run", run, env={"ASK":"a"}, code=1)
+        self.call("reply", run, first["tasks"][0]["question"], "continue")
+        self.assertEqual(self.call("resume", run)["status"], "done")
+
+    def test_list_survives_a_missing_or_invalid_dashboard_projection(self):
+        run1 = self.create("--to", "agy", "first")
+        run2 = self.create("--to", "agy", "second")
+        path = self.data / "teams"
+        (path / run1 / "island.json").unlink()
+        (path / run2 / "island.json").write_text(json.dumps({"id":run2, "updated":123}))
+        (path / "t-11111111111111").mkdir()
+        (path / "t-11111111111111" / "run.json").write_text("{")
+        runs = self.call("list")["runs"]
+        self.assertEqual({s["id"] for s in runs}, {run1, run2})
+        self.assertEqual({s["title"] for s in runs}, {"first", "second"})
+        self.assertFalse((path / run1 / "island.json").exists())
+
+    def test_stale_paid_reply_is_never_attached_to_another_dispatch(self):
+        run = self.create("--to", "agy", "job")
+        f = self.data / "teams" / run / "run.json"
+        state = json.loads(f.read_text())
+        state.update(status="running", pid=0, calls=1)
+        task = state["tasks"][0]
+        task.update(status="running", attempts=[{"dispatch":"current"}], dispatch="current",
+                    pending_reply={"dispatch":"obsolete", "owner":"agy", "answer":"old"})
+        f.write_text(json.dumps(state))
+        result = self.call("resume", run, code=1)
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(result["tasks"][0].get("pending_reply"))
+        self.assertFalse(result["tasks"][0].get("answer"))
+        self.assertFalse(self.trace())
+
+    def test_only_lead_questions_offer_a_coordinator_reply(self):
+        run = self.create("two peers")
+        peer = self.call("ask", run, "--sender", "task1", "--to", "task2", "Which port?")
+        self.call("ask", run, "--sender", "task2", "Can I choose a port?")
+        snap = self.call("status", run, "--brief")
+        self.assertEqual(snap["unresolved_count"], 2)
+        self.assertEqual([t.get("question_to_lead") for t in snap["tasks"]], [False, True])
+        self.assertTrue(snap["tasks"][0]["question_pending"])
+        self.assertNotIn(peer["id"], [m["id"] for m in self.call("inbox", run)["messages"]])
+
+    def test_island_live_question_detail_uses_the_selected_language(self):
+        for language, expected in (("zh", "已收到回复"), ("en", "Reply available")):
+            run = self.create("--to", "agy", "question")
+            folder = self.data / "teams" / run
+            path = folder / "run.json"
+            state = json.loads(path.read_text())
+            state.update(status="running", pid=os.getpid())
+            state["tasks"][0].update(status="running", dispatch="test")
+            path.write_text(json.dumps(state))
+            q = self.call("ask", run, "--sender", "task1", "Which port?")
+            self.call("reply", run, q["id"], "8080", env={"CROSS_AI_LANG": language})
+            row = json.loads((folder / "island.json").read_text())["tasks"][0]
+            self.assertEqual(row["detail"], expected)
+            self.assertFalse(row["question_pending"])
+            self.assertEqual(row["status"], "running")

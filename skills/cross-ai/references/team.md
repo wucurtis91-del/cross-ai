@@ -61,3 +61,11 @@ cross-ai team run ID --write --check 'python3 -m unittest discover -s tests'
 只在用户授权写入、项目代码和验收命令可信时执行。继续写入时重新提供 `--write` 和 `--check`。验收命令可重复提供，不经过 shell。普通目录从空输出目录开始。Git 工作树（worktree）隔开文件副本，仍共享账号、网络、端口、数据库和 Git 引用。`paths` 在收取成果时核对，无法阻止执行期间的外部操作。冲突会停下。调度器不会自动合入原项目或推送。
 
 对已在远端的同一候选提交，用 `team ci ID --revision 完整提交哈希 --wait 120` 核对 GitHub Checks。失败时若有多名可能的作者，加 `--task parser` 指明负责人。确认后再恢复写入和验收。新提交必须重新核对远端结果。
+
+## 异常退出后如何接手
+
+1. 先运行 `cross-ai team handoff ID`，再用 `cross-ai team status ID --wait 30` 判断原协调进程是否仍在运行。切换协调者不会强行停止旧进程。`handoff` 会显示已读但尚未答复的问题编号，消息原文见 `team inbox ID --all`。
+2. 协调进程退出后，先核对是否还有成员运行。确认要继续整个任务后用 `team resume ID`。仍在运行的成员会阻止恢复。已落盘且派发编号一致的只读提问、互评和汇总结果可以取回，不必重复调用。写入、正式审查和本地验收中断后仍应检查现场。没有回执时，无法判断厂商是否计费。
+3. 恢复写入前查看原工作目录。重新派发会先保留可安全复制的未提交草稿，备份位置见 `team handoff ID`。预检因敏感文件、越界或备份限制而拒绝时，不消耗新调用。用 `team status ID --json` 核对 `attempts` 中的 `dispatched`、`model`、`tokens` 和 `counted_tokens`。后者在缺少有效回执时可能采用估算。
+4. 启用 `--min-quota` 的任务遇到已过预计重置时间的旧读数时会等待。`quota --refresh` 重新读取记录，实际余额以新的厂商回执为准。
+5. 已主动查询的远端检查（CI）仍在排队、执行中或结果未知时，任务会暂停。用提示中的 `team ci` 命令再次核对同一提交。此期间 `resume` 无法代替远端确认。

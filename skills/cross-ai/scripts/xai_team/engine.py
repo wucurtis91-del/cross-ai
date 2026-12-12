@@ -16,7 +16,7 @@ import xai_workspace as ws
 from xai_common import T
 from .plan import clean, LOCAL, require, TeamError
 from .store import edit, event, folder, question, read, refresh, task
-from .worker import input_data, perform, SCRIPT
+from .worker import format_reply, input_data, perform, SCRIPT
 
 
 def reset(s, key, feedback=""):
@@ -109,7 +109,7 @@ def limits(s, t, prompt):
     if s["min_quota"]:
         import xai_quota
         snap = xai_quota.snapshot(max_age=900)
-        quota = xai_quota.judged_lowest(snap, t["owner"]) if t["owner"] in snap else None
+        quota = xai_quota.confirmed_lowest(snap, t["owner"], group_only=True)
         if not quota or quota["remaining_percent"] < s["min_quota"]:
             return cost, T("额度不足或缓存过期，请刷新额度", "Low or stale quota. Refresh quota")
     return cost, ""
@@ -143,8 +143,20 @@ def settle(s, key, did, result):
     if t.get("dispatch") != did:
         return
     t.pop("pid", None)
+    t.pop("pending_reply", None)
     reserve = t.pop("reserved", 0)
-    s["used_tokens"] += max(0, result.get("tokens") or reserve)
+    if result.get("dispatched") is False and t["kind"] not in LOCAL:
+        s["calls"] -= 1
+        reserve = 0
+    used = max(0, result.get("tokens") or reserve)
+    s["used_tokens"] += used
+    # Provider reports can include display labels and multiple names. Only a plan selects a model.
+    actual_model = result.pop("model", None)
+    t["attempts"][-1].update(dispatched=result.get("dispatched", True), model=actual_model,
+                             tokens=result.get("tokens"), counted_tokens=used)
+    if actual_model:
+        t["reported_model"] = actual_model
+    t.pop("dispatched", None)
     if s.get("cancel"):
         result = dict(status="cancelled", detail="Cancelled")
     if t.get("question") and not s.get("cancel"):
@@ -165,7 +177,7 @@ def settle(s, key, did, result):
     attempt = t["attempts"][-1]
     attempt.update(ended=time.time(), status=t["status"], detail=t["detail"][:250],
                    revision=t.get("verified") or t.get("reviewed") or t.get("output", {}).get("revision"),
-                   artifact=t["artifact"], tokens=result.get("tokens"))
+                   artifact=t["artifact"])
     event(s, "finish", task=key, dispatch=did, status=t["status"])
     n = t.get("auto_retries", 0)
     if (t["status"] == "failed" and t["kind"] in ("ask", "critique", "judge", "review")
@@ -268,9 +280,24 @@ def recover(s):
         if t["status"] != "running":
             continue
         require(not xc.pid_alive(t.get("pid")), "Worker may still be live. Wait before recovery")
-        t.update(status="failed", detail="Interrupted. Inspect workspace before retry")
-        s["used_tokens"] += t.pop("reserved", 0)
-        t["attempts"][-1].update(status="interrupted", ended=time.time())
+        reply = t.pop("pending_reply", None)
+        if (not s.get("cancel") and t["kind"] in ("ask", "critique", "judge")
+                and isinstance(reply, dict) and reply.get("owner") == t["owner"]
+                and reply.get("dispatch") and reply["dispatch"] == t.get("dispatch")
+                and isinstance(reply.get("answer"), str) and reply["answer"].strip()):
+            receipt = dict(model=reply.get("model"), tokens=xc.as_int(reply.get("tokens")))
+            result = format_reply(s, t, reply, False, receipt)
+            settle(s, t["id"], reply["dispatch"], result)
+            t["attempts"][-1]["recovered"] = True
+            event(s, "reply-recovered", task=t["id"], dispatch=reply["dispatch"])
+            continue
+        if t.get("question"):
+            t.update(status="waiting")
+        else:
+            t.update(status="failed", detail="Interrupted. Inspect workspace before retry")
+        reserved = t.pop("reserved", 0)
+        s["used_tokens"] += reserved
+        t["attempts"][-1].update(status="interrupted", ended=time.time(), counted_tokens=reserved)
     event(s, "recovered")
 
 
@@ -278,7 +305,7 @@ def prepare(s, args):
     host = xc.detect_host()
     require(not host or host == s["coordinator"], "Switch coordinator with team takeover --from before running")
     require(not s.get("cleaned"), "Archived team")
-    require(not s.get("ci_pending"), "Resolve CI failure with team ci --task before resuming")
+    require(not s.get("ci_pending"), s.get("reason") or "Check the pending revision with team ci")
     require(not args.check or any(t["kind"] == "verify" for t in s["tasks"]),
             "Checks are valid only in isolated build or race tasks")
     require(s["status"] != "cancelled" or args.retry, "Cancelled run. Select an explicit --retry TASK")
@@ -302,7 +329,7 @@ def prepare(s, args):
             t["owner"] = args.to
             t.pop("model", None)
             t.pop("effort", None)
-        reset(s, args.retry)
+        reset(s, args.retry, t.get("fix", ""))
     elif args.to:
         raise TeamError("Use --to with --retry")
     for t in s["tasks"]:
@@ -394,6 +421,8 @@ def ci(args):
             "Expected an active verified Git candidate")
     candidates = [t for t in s["tasks"] if t.get("verified") == args.revision and t["status"] == "done"]
     require(len(candidates) == 1, "Revision is not the verified candidate")
+    require(not s.get("ci_pending") or s["ci"]["revision"] == args.revision,
+            "Resolve checks for the previous candidate before switching revisions")
     output = candidates[0]["output"]
     review_output(s, output)
     require(0 <= args.wait <= 3600, "Invalid CI wait")
@@ -409,7 +438,11 @@ def ci(args):
         state["ci"] = result
         if result["status"] in ("passed", "failed"):
             state.pop("ci_pending", None)
-        if result["status"] == "passed" and all(t["status"] == "done" for t in state["tasks"]):
+        if result["status"] in ("pending", "unknown"):
+            state.update(status="blocked", ci_pending=True, verdict="incomplete",
+                         reason=T("远端检查尚未确认，重新查询", "Remote checks unconfirmed. Recheck with")
+                         + f" cross-ai team ci {args.id} --revision {args.revision}")
+        elif result["status"] == "passed":
             finalize(state)
         event(state, "ci", status=result["status"], revision=args.revision)
         if result["status"] == "failed":

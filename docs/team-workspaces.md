@@ -28,6 +28,20 @@ cross-ai team run ID --write --check 'python3 -m unittest discover -s tests'
 
 可重复提供 `--check`。每条命令直接按参数列表运行，管道、重定向、通配符和环境变量不会由 shell 自动展开。测试会执行候选项目里的代码。只有在命令和项目都可信时才运行。未给出验收命令时，验证步骤会等待。超时、取消、非零退出码或验收期间候选内容发生变化，都不能通过。让测试把报告和缓存写到工作区之外，或在 Git 项目里使用忽略目录。
 
+## 写入中断后继续
+
+先在 `team status ID --json` 确认失败任务，检查 `$CROSS_AI_HOME/teams/ID/workspaces/任务名/` 里的草稿。假如 `parser` 中断，另一位作者已经完成，可只重试 `parser`，再重新集成和验收受影响的版本。
+
+```sh
+cross-ai team resume ID --retry parser --write --check 'python3 -m unittest discover -s tests'
+```
+
+重试会沿用原目录。再次派发写入前，cross-ai 把 Git 工作树中相对 HEAD 的未提交文件（含未跟踪文件）或普通目录中的输出另存到本次任务的 `drafts/任务名/摘要/files/`。Git 忽略的未跟踪文件不复制。`manifest.json` 记录当时的 HEAD 和已删除的路径。备份保留文件内容，不记录暂存状态。相同草稿复用一份备份，清理后仍可查看。
+
+用 `cross-ai team handoff ID` 查看最近的备份路径。各次重试的备份位置见任务记录中 `attempts` 里的 `draft`。需要恢复时，先对照文件再手动取回需要的部分。修复任务会比对历次交付的文件内容，换一个提交号或回到旧内容都不算完成修复。
+
+每份草稿最多 256 个路径、合计 8 MiB。遇到越界文件、链接、二进制内容、疑似密钥、同一文件部分暂存或超限时，会在派发前停止。先检查原目录，把不宜交给执行者的文件移出，再决定是否继续。密钥识别只覆盖部分常见格式，备份也应按项目原文保管。
+
 ## 找到结果并收尾
 
 1. 查看 `status ID --json` 的 `base` 和各任务的 `output`。其中 `revision` 是提交号或非 Git 文件内容摘要，`files` 是改动清单，`cwd` 是工作目录，`artifact` 指向补丁或输出目录。分工模式查看 `bundle` 和 `verify`，竞选模式查看选中的版本。核对通过的版本与要采用的版本一致。

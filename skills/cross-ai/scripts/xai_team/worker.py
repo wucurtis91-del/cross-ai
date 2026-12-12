@@ -84,8 +84,13 @@ def relay(s, t, cwd, prompt, seconds, reviewing):
     cmd = [sys.executable, "-I", str(SCRIPT), "review" if reviewing else "ask", "--json", "--no-auto-skill",
            "--from", s["coordinator"], "--to", t["owner"], "--timeout", str(max(1, int(seconds)))]
     for field in ("model", "effort"):
-        if t.get(field):
-            cmd += ["--" + field, t[field]]
+        value = t.get(field)
+        # Legacy runs recorded the provider's display text as the model after a call.
+        if field == "model" and value and len(t["attempts"]) > 1 and "model" not in t["attempts"][-2]:
+            if value in ("默认", "default") or "," in value:
+                continue
+        if value:
+            cmd += ["--" + field, value]
     if reviewing:
         require(len(prompt.encode()) < 90000, "Review context too large. Split the task")
         cmd += ["--focus", prompt]
@@ -130,6 +135,10 @@ def relay(s, t, cwd, prompt, seconds, reviewing):
         msg = xc.scrub(response.get("incomplete") or response.get("error") or "No answer")[0][:1000]
         transient = bool(re.search(r"(?i)429|rate.?limit|timeout|timed out|temporar|no answer|没有回答|超时|限流", msg))
         return dict(status="failed", detail=msg, retryable=transient, **receipt)
+    return format_reply(s, t, response, reviewing, receipt)
+
+
+def format_reply(s, t, response, reviewing, receipt):
     if reviewing:
         review = response.get("review") or {}
         text = json.dumps(review, ensure_ascii=False, indent=2)
@@ -176,7 +185,17 @@ def perform(s, t, checks, seconds):
     candidate = task(s, t["candidate"])["output"] if t.get("candidate") else None
     if candidate:
         require(ws.check_output(*prefix, Path(candidate["cwd"]).name, candidate), "Candidate changed before review")
-    directory = ws.prepare(*prefix, key) if kind == "write" else candidate["cwd"] if candidate else cwd
+    directory, draft = candidate["cwd"] if candidate else cwd, ""
+    if kind == "write":
+        try:
+            directory, draft = ws.prepare_write(*prefix, key, t["paths"])
+        except ws.WorkspaceError as exc:
+            return dict(status="failed", detail=xc.scrub(str(exc))[0][:500], dispatched=False)
+        if draft:
+            with edit(s["id"]) as current:
+                active = task(current, key)
+                require(active.get("dispatch") == t["dispatch"], "Stale dispatch")
+                active["draft"] = active["attempts"][-1]["draft"] = draft
     prompt = t["_input"]
     reviewing = kind == "review" and (not candidate or base)
     if kind == "review" and candidate and not base:
@@ -185,7 +204,8 @@ def perform(s, t, checks, seconds):
     if kind == "write" and result["status"] == "done":
         try:
             output = ws.capture(*prefix, key, t["paths"])
-            if t.get("fix") and len(t["attempts"]) >= 2 and t["attempts"][-2].get("revision") == output["revision"]:
+            previous = [a["revision"] for a in t["attempts"][:-1] if a.get("revision")]
+            if t.get("fix") and previous and ws.same_content(cwd, base, output["revision"], previous):
                 result.update(status="failed", detail="Repair did not change the candidate")
                 return result
             result.update(output=output, artifact=output["artifact"], detail=output["revision"][:12])

@@ -370,6 +370,107 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual((Path(out["cwd"]) / "app.py").read_text(), "new")
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
 
+    def test_retry_keeps_interrupted_draft_and_leaves_other_writer_untouched(self):
+        self.init()
+        first, empty = ws.prepare_write(self.repo, self.base, self.run_dir, "parser")
+        self.assertEqual(empty, "")
+        work = Path(first)
+        peer = self.prepare("tests")
+        (peer / "test.py").write_text("from the other writer")
+        previous = self.capture("tests")
+        (work / "app.py").unlink()
+        (work / "new.py").write_text("interrupted draft")
+        git(work, "add", "new.py")
+        (work / "unsaved.py").write_text("untracked draft")
+        (work / "cache").mkdir()
+        (work / "cache/.env").write_text("private")
+        before = git(work, "status", "--porcelain")
+        active, draft = ws.prepare_write(self.repo, self.base, self.run_dir, "parser", ["*.py"])
+        self.assertEqual(active, first)
+        self.assertEqual(before, git(work, "status", "--porcelain"))
+        self.assertEqual(ws.prepare_write(self.repo, self.base, self.run_dir, "parser")[1], draft)
+        self.assertTrue(draft)
+        saved = Path(draft)
+        self.assertTrue(saved.is_relative_to(self.run_dir / "drafts" / "parser"))
+        self.assertEqual(ws.xc.read_json(saved / "manifest.json")["deleted"], ["app.py"])
+        self.assertFalse((saved / "files/.gitignore").exists())
+        self.assertFalse((saved / "files/cache").exists())
+        self.assertFalse((saved / "files/.git").exists())
+        (work / "new.py").write_text("replacement")
+        (work / "unsaved.py").unlink()
+        self.assertEqual((saved / "files/new.py").read_text(), "interrupted draft")
+        self.assertEqual((saved / "files/unsaved.py").read_text(), "untracked draft")
+        self.assertTrue(ws.check_output(self.repo, self.base, self.run_dir, "tests", previous))
+        self.assertEqual((self.repo / "app.py").read_text(), "original\n")
+        self.assertNotIn(str(work), ws.cleanup(self.repo, self.base, self.run_dir))
+        self.assertTrue((saved / "files/new.py").exists())
+
+    def test_retry_refuses_unsafe_or_oversized_files_without_overwriting_them(self):
+        self.init()
+        tree = self.prepare("failed")
+        for name, text in [(".env", "private"), ("x.py", "sk-ant-" + "a" * 24),
+                           ("huge.py", "x" * 1100), ("unexpected.sh", "shell")]:
+            with self.subTest(name=name), mock.patch.object(ws, "_DRAFT_BYTES", 1024):
+                path = tree / name
+                path.write_text(text)
+                with self.assertRaises(ws.WorkspaceError):
+                    ws.prepare_write(self.repo, self.base, self.run_dir, "failed", [".env", "*.py"])
+                self.assertEqual(path.read_text(), text)
+                path.unlink()
+        (tree / "alias").symlink_to(self.repo / "app.py")
+        with self.assertRaises(ws.WorkspaceError):
+            ws.prepare_write(self.repo, self.base, self.run_dir, "failed")
+        self.assertFalse(any(p.is_file() for p in (self.run_dir / "drafts").rglob("*")))
+
+    def test_retry_refuses_a_partially_hidden_worktree_and_edited_backups(self):
+        self.init()
+        work = self.prepare("task")
+        git(work, "update-index", "--assume-unchanged", "app.py")
+        (work / "app.py").write_text("hidden draft")
+        (work / "extra.py").write_text("visible")
+        with self.assertRaises(ws.WorkspaceError):
+            ws.prepare_write(self.repo, self.base, self.run_dir, "task")
+        git(work, "update-index", "--no-assume-unchanged", "app.py")
+        _, draft = ws.prepare_write(self.repo, self.base, self.run_dir, "task")
+        hand = Path(draft) / "files/app.py"
+        hand.write_text("hand-edited")
+        with self.assertRaises(ws.WorkspaceError):
+            ws.prepare_write(self.repo, self.base, self.run_dir, "task")
+        self.assertEqual(hand.read_text(), "hand-edited")
+        self.assertEqual((work / "app.py").read_text(), "hidden draft")
+
+    def test_plain_draft_and_captured_git_repair(self):
+        self.base = ""
+        plain = self.prepare("document")
+        (plain / "answer.md").write_text("draft")
+        _, draft = ws.prepare_write(self.repo, "", self.run_dir, "document")
+        (plain / "answer.md").write_text("overwritten")
+        self.assertEqual((Path(draft) / "files/answer.md").read_text(), "draft")
+        self.init()
+        (self.prepare("code") / "app.py").write_text("edit")
+        self.capture("code")
+        self.assertEqual(ws.prepare_write(self.repo, self.base, self.run_dir, "code")[1], "")
+
+    def test_same_content_uses_tree_not_just_commit_or_last_attempt(self):
+        self.init()
+        work = self.prepare("author")
+        (work / "app.py").write_text("A")
+        a = self.capture("author")["revision"]
+        git(work, "commit", "--allow-empty", "-qm", "no content change")
+        a2 = self.capture("author")["revision"]
+        self.assertNotEqual(a, a2)
+        self.assertTrue(ws.same_content(self.repo, self.base, a2, [a]))
+        (work / "app.py").write_text("B")
+        b = self.capture("author")["revision"]
+        self.assertFalse(ws.same_content(self.repo, self.base, b, [a, a2]))
+        (work / "app.py").write_text("A")
+        a3 = self.capture("author")["revision"]
+        self.assertTrue(ws.same_content(self.repo, self.base, a3, [a, b]))
+        self.assertTrue(ws.same_content(self.repo, "", "a" * 64, ["a" * 64, "b" * 64]))
+        self.assertFalse(ws.same_content(self.repo, "", "c" * 64, ["a" * 64]))
+        with self.assertRaises(ws.WorkspaceError):
+            ws.same_content(self.repo, self.base, b, ["HEAD"])
+
     def test_verify_timeout_and_nonzero_exit(self):
         error = ws.verify(self.repo, [sys.executable, "-c", "raise SystemExit(7)"], 5)
         self.assertEqual((error["ok"], error["exit"]), (False, 7))

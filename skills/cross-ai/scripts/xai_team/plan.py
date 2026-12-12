@@ -42,7 +42,8 @@ def custom(tasks, coordinator):
             {"id", "title", "owner", "prompt", "needs", "kind", "paths", "model", "effort", "accept"}),
             "Unknown task field. Never put commands in a plan")
         key = item.get("id", "")
-        require(isinstance(key, str) and ID.fullmatch(key) and key not in ids, "Invalid or duplicate task id")
+        require(isinstance(key, str) and ID.fullmatch(key) and key != "lead" and key not in ids,
+                "Invalid, reserved or duplicate task id")
         ids.add(key)
         owner, kind = item.get("owner"), item.get("kind", "ask")
         require(kind in ("ask", "write", "review", "gate"), "Unknown task kind")

@@ -28,6 +28,20 @@ cross-ai team run ID --write --check 'python3 -m unittest discover -s tests'
 
 Repeat `--check` for multiple commands. Each command runs directly as an argument list. Shell pipes, redirection, wildcards and environment variables are not expanded. Tests execute code from the candidate. Run them only when both the command and project are trusted. Missing checks block verification. A timeout, cancellation, nonzero exit or candidate mutation prevents a pass. Direct reports and caches outside the workspace, or use ignored folders in Git projects.
 
+## Resume interrupted edits
+
+Check `team status ID --json` for the failed task, then inspect its draft in `$CROSS_AI_HOME/teams/ID/workspaces/TASK/`. If `parser` failed while another writer finished, retry just `parser`. Integration and verification run again for the affected candidate.
+
+```sh
+cross-ai team resume ID --retry parser --write --check 'python3 -m unittest discover -s tests'
+```
+
+The writer resumes in the same directory. Before dispatch, cross-ai saves uncommitted files relative to Git HEAD, including untracked files, or the outputs of a plain folder, under `drafts/TASK/DIGEST/files/` in the run directory. Git-ignored untracked files are excluded. The adjacent `manifest.json` records HEAD and deleted paths. Backups preserve file contents without recording staging state. Identical drafts reuse a backup. Backups survive cleanup.
+
+Use `cross-ai team handoff ID` for the latest backup paths. Each attempt with a backup also records its `draft` path under `attempts`. Compare files before manually restoring the parts you need. For repairs, cross-ai checks content against previous deliveries. Changing only the commit ID or reverting to an older version cannot satisfy a repair request.
+
+Each draft can contain up to 256 paths and 8 MiB in total. Out-of-scope paths, links, binary content, suspected secrets, partially staged files or excess size stop dispatch. Inspect the original directory and move aside files the writer should not see before deciding to retry. Secret detection covers only common formats. Protect backups like the original project files.
+
 ## Inspect and finish
 
 1. Inspect `base` and each task’s `output` in `status ID --json`. The `revision` is a commit ID or a plain-folder digest. The `files` list identifies changes, `cwd` is the working directory and `artifact` points to a patch or output folder. For joint work, inspect `bundle` and `verify`. For a race, inspect the chosen candidate. Match its revision to the verified revision.

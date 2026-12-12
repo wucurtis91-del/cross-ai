@@ -34,7 +34,7 @@ cross-ai ask --to agy --allow-cmd "git log" --allow-cmd pytest "这个测试为�
 | `--skill NAME` | 这件事要照某个 skill 做：把它的 SKILL.md 原文附给对方（可重复，逗号分隔也行），只读时把它的文件夹也给对方读。问题里写了 `/名字`、`$名字`、「名字 skill」的自动附上，`--no-auto-skill` 关掉。见下面 [skills](#skills三家的个人-skill) |
 | `--timeout 秒` | 每家最长等多久（默认 900） |
 | `--background` | 放后台，马上返回任务编号 |
-| `--out PATH` | 回答另存一份 |
+| `--out PATH` | 回答另存一份。保存失败时以 1 退出，已经收到的答复仍会写到标准输出 |
 
 各家怎么跑（细节在 [`references/vendors.md`](../skills/cross-ai/references/vendors.md)）：
 
@@ -87,6 +87,10 @@ cross-ai cancel 1203-0517
 
 `retry 编号` 在前台补跑符合条件的只读 `partial` 任务，只向缺席的目标重新发起调用，消耗对应额度，结果更新到原编号。复用答复前会核对提示词、已附内容、模型设置、Git 提交和审查补丁。对方自行读取的其他文件若有改动，请重新发起任务。写入、追问、额外命令授权、`--out`、输入已脱敏或附件未贴全的任务不支持补跑。
 
+如果工作进程意外退出，用 `result 编号` 查看已经收到的答复。最终输出不可用时，`result 编号 --json` 会把先到的答复放在 `early` 里。缺席的调用可能仍在运行或已经计费，这类 `partial` 任务不支持直接补跑。
+
+同一编号一次只允许一个补跑进程。需要中止时，在发起补跑的终端里停止。输出管道关闭或命令中断后，先用 `status 编号` 和 `result 编号` 核对结果。派发后中断的补跑标为 `interrupted`，再次 `retry` 会被拒绝，以免重复计费。
+
 任务记在 `~/.cross-ai/jobs/`（规格、输出、错误输出；最多留 50 个已结束的任务，运行中的另计）。后台进程和当前终端脱开、自成一组，`cancel` 整组停掉。「预计花费」那一行在任务的错误输出里（`status` 显示最后几行，`result` 打到标准错误）。Windows 上用新进程组和 `taskkill /T`，实验性，没测过。
 
 ## transfer：把对话转到另一家接着聊
@@ -125,9 +129,11 @@ cross-ai statusline install # 装进 Claude Code 的状态栏；uninstall 恢复
 
 | | 从哪读 |
 |---|---|
-| Codex | Codex 自己写在对话记录（`rollout-*.jsonl`）里的 `rate_limits`，取最近 30 个记录里最新的一条。用 Codex 聊过一句以后才有；数字是那时的，过了重置时间按满额算 |
+| Codex | Codex 自己写在对话记录（`rollout-*.jsonl`）里的 `rate_limits`，取最近 30 个记录里最新的一条。只显示该条回执实际报告的窗口。当前时间已过预计重置点时，等待新的回执 |
 | Antigravity | `agy usage --output-format json`（起一个进程，约 2–3 秒），按模型分组（Gemini、Claude/GPT），每组 5 小时和每周两个窗口 |
 | Claude | `cross-ai statusline`：Claude Code 命令行每次刷新状态栏，会把带 `rate_limits` 的 JSON 交给状态栏命令（订阅登录时才有）。其次读 [CodexBar](https://github.com/steipete/CodexBar) 菜单栏应用的历史记录（macOS）；`--claude` 让 CodexBar 命令行现读 |
+
+`quota --refresh` 会重新读取本机记录，不能强制厂商重置额度。预计重置时间已过而新记录未到时，界面显示“待刷新”。团队启用 `--min-quota` 后，相关窗口缺少新读数会暂停派单。JSON 的 `reported_percent` 保留最后一次已上报的数值。若 `reset_passed` 为真，旧版兼容字段 `remaining_percent` 仍为 100，不能作为实际余额。
 
 `statusline install` 把 `~/.claude/settings.json` 的 `statusLine` 换成 `cross-ai statusline`（先备份）。原来的状态栏命令记在配置项 `statusline_chain`，每次用同一份输入照常跑、照常显示；没有原来的命令就输出一行「模型 · 上下文 · 各窗口剩多少 · 另外两家剩多少」。`uninstall` 恢复原来的设置。缓存在 `~/.cross-ai/quota/`。
 

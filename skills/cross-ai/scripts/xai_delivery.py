@@ -82,29 +82,73 @@ def progress_path(jobs):
     return None
 
 
+def begin_retry(jobs, args):
+    """Persist intent before invoking a peer. A crash must never re-enable the original replay."""
+    spec = getattr(args, "_retry_job", None)
+    if not spec:
+        return
+    cached = spec["replay"]["cached"]
+    active = {k: v for k, v in spec.items() if k not in ("pgid", "finished", "exit", "saved_output")}
+    active.update(status="running", retrying=True, pid=os.getpid(),
+                  progress=[r for r in spec.get("progress", []) if r["ok"]],
+                  outcome=outcome(spec["targets"], cached, status="running"))
+    try:
+        xc.write_json(jobs / (spec["id"] + ".json"), active)
+    except OSError:
+        xc.die(xc.T("无法保存补跑状态，未发起调用。", "Cannot save retry state. No calls made."))
+
+
 def record(jobs, targets, results, review=False, final=False, args=None):
+    retry = getattr(args, "_retry_job", None)
+    if retry and not final:
+        results = retry["replay"]["cached"] + results
     summary = outcome(targets, results, review, status=None if final else "running")
-    progress = progress_path(jobs)
-    if progress is not None or getattr(args, "_retry", None):
+    progress = jobs / (retry["id"] + ".progress") if retry else progress_path(jobs)
+    if progress is not None:
         payload = {"outcome": summary,
                    "progress": [{"target": r["target"], "ok": r["ok"], "seconds": r["seconds"]} for r in results]}
-        if not final:
-            # A reader may inspect finished peers even if another vendor hangs.
-            payload["early"] = results
         if summary["status"] == "partial" and getattr(args, "_signature", None):
             payload["replay"] = {"signature": args._signature, "missing": summary["missing"],
                                  "cached": [r for r in results if r["ok"]]}
-        if progress is not None:
-            xc.write_json(progress, payload)
-        else:
+        if retry and final:
             args._receipt = payload
+        try:
+            # Keep the last replies available until the worker commits the final job record.
+            xc.write_json(progress, dict(payload, early=results))
+        except OSError:
+            xc.note(xc.T("无法写入任务进度，请保留本次输出。", "Could not save job progress. Keep this output."))
     return summary
+
+
+def save_retry(jobs, spec, stdout, stderr):
+    """A missing output sidecar must not make a completed call eligible for replay."""
+    jid = spec["id"]
+    spec.pop("saved_output", None)
+    try:
+        atomic_text(jobs / f"{jid}.out", stdout)
+        atomic_text(jobs / f"{jid}.err", stderr)
+    except OSError:
+        spec["saved_output"] = {"stdout": stdout, "stderr": stderr}
+        xc.note(xc.T("独立输出文件写入失败，结果改存到任务记录。", "Saving results inside the job record."))
+    xc.write_json(jobs / f"{jid}.json", spec)
+    with contextlib.suppress(OSError):
+        (jobs / f"{jid}.progress").unlink(missing_ok=True)
+
+
+def job_output(jobs, spec, key):
+    if spec.get("saved_output"):
+        return spec["saved_output"].get(key, "")
+    ext = "out" if key == "stdout" else "err"
+    try:
+        return (jobs / f"{spec['id']}.{ext}").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
 
 
 def job_info(jobs, spec, status, with_output=False):
     """Expose neither raw arguments nor stdin nor the host's environment."""
     jid = spec["id"]
-    receipt = xc.read_json(jobs / f"{jid}.progress")
+    receipt = xc.read_json(jobs / f"{jid}.progress") if status in ("running", "interrupted", "cancelled") else {}
     details = {k: spec.get(k) for k in ("id", "kind", "targets", "created", "finished", "exit")}
     details["status"] = status
     details["progress"] = receipt.get("progress", spec.get("progress", []))
@@ -116,11 +160,13 @@ def job_info(jobs, spec, status, with_output=False):
         summary = dict(summary, status=status, verdict="incomplete")
     details["outcome"] = summary
     if with_output:
-        for key, ext in (("stdout", "out"), ("stderr", "err")):
-            file = jobs / f"{jid}.{ext}"
-            details[key] = file.read_text(encoding="utf-8", errors="replace") if file.exists() else ""
-        if receipt.get("early"):
-            details["early"] = receipt["early"]
+        for key in ("stdout", "stderr"):
+            details[key] = "" if spec.get("retrying") else job_output(jobs, spec, key)
+        early = receipt.get("early") or spec.get("early")
+        if spec.get("retrying") and not early:
+            early = spec["replay"]["cached"]
+        if early:
+            details["early"] = early
     return details
 
 
@@ -158,7 +204,8 @@ def replay_cache(args, targets, cwd, prompt, allow, *, unsafe=False, patch=""):
         xc.die(xc.T("输入、补丁、版本或权限已经改变，不能合并旧结果。请重新发起任务。",
                     "Inputs, patch, revision or permissions changed. Start a new job."))
     cached = {r["target"]: r for r in retry["cached"] if r["ok"]}
-    if not cached or not set(cached) < set(targets) or set(cached) & set(retry["missing"]):
+    if (not cached or not set(cached) < set(targets)
+            or [t for t in targets if t not in cached] != retry["missing"]):
         xc.die(xc.T("无法核对旧结果。请重新发起任务。", "Cannot verify saved results. Start a new job."))
     return cached
 

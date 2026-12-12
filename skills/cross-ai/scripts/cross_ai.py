@@ -637,16 +637,17 @@ def announce_costs(targets, prompt, opts_for):
     return est
 
 
-def run_many(targets, prompt, opts_for, *, review=False, expected=None):
+def run_many(targets, prompt, opts_for, *, args, review=False, expected=None):
     """Publish each reply on arrival, then return in the requested order."""
     est = announce_costs(targets, prompt, opts_for)
+    delivery.begin_retry(JOBS, args)
 
     def one(t):
         t0 = time.monotonic()
         try:
             r = RUNNERS[t](prompt, opts_for(t))
         except SystemExit:
-            if len(targets) == 1:
+            if len(expected or targets) == 1:
                 raise
             r = _result(t, False, error=T("无法启动命令，请查看错误输出。", "Cannot launch command. Check stderr."))
         except (OSError, ValueError, AttributeError, TypeError, OverflowError) as exc:
@@ -661,15 +662,22 @@ def run_many(targets, prompt, opts_for, *, review=False, expected=None):
         r["seconds"] = round(time.monotonic() - t0, 1)
         r["est_tokens"] = est[t]
         return r
+
+    def received(row):
+        # Log on the collecting thread, before another peer can abort the entire batch.
+        opts = opts_for(row["target"])
+        log_call("review" if review else "ask", args.frm or detect_host(), row, opts.cwd, len(prompt), opts)
+        return row
+
     if len(targets) == 1:
-        return [one(targets[0])]
+        return [received(one(targets[0]))]
     got = {}
     with ThreadPoolExecutor(max_workers=len(targets)) as ex:
         pending = {ex.submit(one, t): t for t in targets}
         for future in as_completed(pending):
-            got[pending[future]] = future.result()
-            if len(got) < len(targets) and os.environ.get(xc.JOB_ENV):
-                delivery.record(JOBS, expected or targets, list(got.values()), review)
+            got[pending[future]] = received(future.result())
+            if len(got) < len(targets) and (os.environ.get(xc.JOB_ENV) or getattr(args, "_retry", None)):
+                delivery.record(JOBS, expected or targets, list(got.values()), review, args=args)
     return [got[t] for t in targets]
 
 
@@ -911,9 +919,7 @@ def cmd_ask(args, *, prompt_text=None):
         if not acquired:
             die(T("已有任务正在写入这个工作区。请等它完成，或指定独立工作树。",
                   "Another writer owns this workspace. Wait for it to finish or use a separate worktree."))
-        fresh = run_many([t for t in targets if t not in cached], prompt, opts_for, expected=targets)
-    for r in fresh:
-        log_call("ask", host, r, cwd, len(prompt), opts_for(r["target"]))
+        fresh = run_many([t for t in targets if t not in cached], prompt, opts_for, expected=targets, args=args)
     combined = {**cached, **{r["target"]: r for r in fresh}}
     results = [combined[t] for t in targets]
     single = len(results) == 1
@@ -926,10 +932,19 @@ def cmd_ask(args, *, prompt_text=None):
             body = f"## {footer(r)}{status}\n\n" + (r["answer"] if r["ok"] else T(f"{MARK} 失败：{r['error']}", f"{MARK} Failed: {r['error']}"))
         if body:
             out_text.append(body)
-    if args.out and out_text:
-        Path(args.out).expanduser().write_text("\n\n".join(out_text) + "\n", encoding="utf-8")
     summary = delivery.record(JOBS, targets, results, final=True, args=args)
+    save_failed = False
+    if args.out and out_text:
+        try:
+            Path(args.out).expanduser().write_text("\n\n".join(out_text) + "\n", encoding="utf-8")
+        except OSError:
+            save_failed = True
+            note(T("--out 保存失败，答复仍在标准输出中。", "Could not save --out. Replies are on stdout."))
     if getattr(args, "ask_json", False):
+        if single and not args.write and os.environ.get("CROSS_AI_DISPATCH"):
+            from xai_team import store
+            with contextlib.suppress(OSError, ValueError):
+                store.deposit_reply(results[0])
         print(json.dumps({"outcome": summary, "answers": results}, ensure_ascii=False))
     elif out_text:
         print("\n\n".join(out_text), flush=True)
@@ -944,6 +959,8 @@ def cmd_ask(args, *, prompt_text=None):
             secs = r.get("seconds", 0)
             note(T(f"{NAMES[r['target']]} 调用失败（{secs:.0f} 秒）：\n{r['error']}", f"{NAMES[r['target']]} call failed ({secs:.0f} s):\n{r['error']}"))
     finish_delivery(args, summary)
+    if save_failed:
+        sys.exit(1)
 
 
 def resolve_cwd(value):
@@ -1299,11 +1316,8 @@ def cmd_review(args):
                                        allow, unsafe=bool(not_sent or info["untracked_note"] or info["redacted"]), patch=info["patch"])
         callees = [t for t in callees if t not in cached]
         got = dict(cached)
-        got.update((r["target"], r) for r in run_many(callees, prompt, opts_for, review=True, expected=targets))
+        got.update((r["target"], r) for r in run_many(callees, prompt, opts_for, review=True, expected=targets, args=args))
         results = [got.get(t) or not_sent[t] for t in targets]
-    for r in results:
-        if r["target"] in callees:  # 未发出或复用的答复不重复记账
-            log_call("review", host, r, info["root"], len(prompt), opts_for(r["target"]))
     summary = delivery.record(JOBS, targets, results, review=True, final=True, args=args)
     if args.json:
         print(json.dumps({"outcome": summary, "scope": info["desc"], "root": info["root"], "reviewers": [
@@ -1373,15 +1387,28 @@ def _job_worker(jid):
         receipt = xc.read_json(progress_file)
         summary = receipt.get("outcome")
         if summary is None:
-            summary = delivery.outcome(spec["targets"], [], status="done" if p.returncode == 0 else "failed")
-        if summary["status"] == "running" or (p.returncode and summary["status"] == "done"):
+            # Jobs queued before delivery receipts existed only supplied a process exit code.
+            legacy_ok = not p.returncode and "outcome" not in spec
+            summary = delivery.outcome(spec["targets"], [], status="done" if legacy_ok else "failed")
+        if summary["status"] == "running":
+            # Never retry unknown in-flight calls after an abnormal child exit.
+            partial = 0 < summary["delivered"] < summary["expected"]
+            summary.update(status="partial" if partial else "failed", verdict="incomplete")
+        elif p.returncode and summary["status"] == "done":
             summary.update(status="failed", verdict="incomplete")
+        if receipt.get("early") and p.returncode:
+            try:
+                has_output = (JOBS / f"{jid}.out").stat().st_size > 0
+            except OSError:
+                has_output = False
+            if not has_output:
+                spec["early"] = receipt["early"]
         spec.update(status=summary["status"], exit=p.returncode, finished=now_iso(),
                     outcome=summary, progress=receipt.get("progress", []))
         if receipt.get("replay"):
             spec["replay"] = receipt["replay"]
         xc.write_json(spec_path, spec)
-        if not receipt.get("early"):
+        with contextlib.suppress(OSError):
             progress_file.unlink(missing_ok=True)
 
 
@@ -1475,9 +1502,8 @@ def cmd_status(args):
         print(json.dumps(delivery.job_info(JOBS, spec, _job_state(spec)), ensure_ascii=False))
         return
     print(_status_line(spec))
-    err = JOBS / f"{spec['id']}.err"
-    if err.exists():
-        lines = [l for l in err.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()][-4:]
+    if not spec.get("retrying"):
+        lines = [l for l in delivery.job_output(JOBS, spec, "stderr").splitlines() if l.strip()][-4:]
         if lines:
             print("\n".join("  " + l for l in lines))
 
@@ -1493,11 +1519,16 @@ def cmd_result(args):
         die(T(f"{spec['id']} 还在跑。等一会儿，或者 cross-ai status {spec['id']} --wait 240。",
               f"{spec['id']} is still running. Wait a bit, or run cross-ai status {spec['id']} --wait 240."), 3)
     else:
-        out, err = JOBS / f"{spec['id']}.out", JOBS / f"{spec['id']}.err"
-        if out.exists():
-            print(out.read_text(encoding="utf-8", errors="replace"), end="")
-        if err.exists() and err.read_text(encoding="utf-8", errors="replace").strip():
-            print(err.read_text(encoding="utf-8", errors="replace").rstrip(), file=sys.stderr)
+        data = delivery.job_info(JOBS, spec, state, with_output=True)
+        if data["stdout"]:
+            print(data["stdout"], end="")
+        elif data.get("early"):
+            note(T("执行意外中断，以下只显示已收到的答复。", "Execution stopped. Only received replies follow."))
+            for row in data["early"]:
+                print(render_review(row) if spec["kind"] == "review" else
+                      f"## {footer(row)}\n\n{row['answer'] or row['error']}")
+        if data["stderr"].strip():
+            print(data["stderr"].rstrip(), file=sys.stderr)
     if state == "partial" and not args.require_all and spec.get("exit") == 0:
         return
     if state != "done":
@@ -1523,6 +1554,7 @@ def cmd_retry(args):
             die(T("不要调用自己。请在原客户端补跑。", "Do not call yourself. Retry in the original client."))
         original.background = False
         original._retry = spec["replay"]
+        original._retry_job = spec
         original.require_all = args.require_all or original.require_all
         if args.json:
             original.ask_json = original.json = True
@@ -1551,22 +1583,34 @@ def cmd_retry(args):
             code = exc.code
         finally:
             os.chdir(old_cwd)
-            print(out.getvalue(), end="")
-            print(err.getvalue(), end="", file=sys.stderr)
         receipt = getattr(original, "_receipt", None)
         if receipt:  # Failed preflight leaves the previous partial job intact.
             spec.pop("replay", None)
             spec.update(receipt, status=receipt["outcome"]["status"], exit=code,
                         retries=spec.get("retries", 0) + 1, finished=now_iso())
-            delivery.atomic_text(JOBS / f"{jid}.out", out.getvalue())
-            delivery.atomic_text(JOBS / f"{jid}.err", err.getvalue())
-            xc.write_json(JOBS / f"{jid}.json", spec)
+            try:
+                delivery.save_retry(JOBS, spec, out.getvalue(), err.getvalue())
+            except OSError:
+                note(T("补跑记录保存失败。请保留本次输出，避免重复调用。",
+                       "Could not save this retry. Keep the output to avoid calling peers twice."))
+                code = 1
+        # A closed pipe must not prevent us from recording a completed call.
+        try:
+            print(out.getvalue(), end="", flush=True)
+        except BrokenPipeError:
+            with contextlib.suppress(OSError):
+                sys.stdout.close()
+            die(T(f"输出管道已关闭。请用 cross-ai result {jid} 查看结果。",
+                  f"Output pipe closed. Read the result with cross-ai result {jid}."), 1)
+        print(err.getvalue(), end="", file=sys.stderr)
         if code:
             sys.exit(code)
 
 
 def cmd_cancel(args):
     spec = find_job(args.id)
+    if spec.get("retrying"):
+        die(T("补跑在前台执行，请在发起补跑的终端中停止。", "Stop a foreground retry in its own terminal."))
     deadline = time.monotonic() + 2
     while spec["status"] == "running" and not spec.get("pid") and time.monotonic() < deadline:
         time.sleep(0.05)

@@ -93,7 +93,10 @@ def dispatch(args):
         require(op in ("inbox", "send", "ask", "reply", "ack"), "Worker cannot coordinate or start calls")
     if op in ("create", "plan"):
         data = plan(args)
-        return store.create(data) if op == "create" else data
+        if op == "plan":
+            data.update(preview=True, id=None)
+            return data
+        return store.create(data)
     if op == "list":
         return {"runs": store.runs(args.cwd)}
     if op == "status":
@@ -130,15 +133,29 @@ def dispatch(args):
 
 def render(data):
     if "runs" in data:
-        return "\n".join(f"{s['id']}  {s['status']}  {s['completed']}/{s['total']}  {s['title']}"
+        return "\n".join(f"{s['id']}  {s['status']}  {s.get('verdict', 'incomplete')}  "
+                         f"{s['completed']}/{s['total']}  {s['title']}"
                          for s in data["runs"]) or T("没有团队任务", "No team runs")
     if "messages" in data and "tasks" not in data:
         return "\n".join(f"{m['id']}  {m['sender']} → {m['to']}  {m['body']}"
                          for m in data["messages"]) or T("没有消息", "No messages")
     if "tasks" not in data:
         return json.dumps(data, ensure_ascii=False)
-    lines = [f"{data['id']}  {data['status']}  {data['title']}",
-             f"{data.get('coordinator', '')} · {data['calls']}/{data['max_calls']} " + T("次调用", "calls")]
+    heading = (T("仅预览，使用 team create 保存任务", "Preview only. Use team create to save")
+               if data.get("preview") else f"{data['id']}  {data['status']}")
+    summary = f"{data.get('coordinator', '')} · {data['calls']}/{data['max_calls']} " + T("次调用", "calls")
+    if data.get("verdict"):
+        completed = sum(t["status"] == "done" for t in data["tasks"])
+        summary += f" · {completed}/{len(data['tasks'])} " + T("已完成", "completed") + " · " + data["verdict"]
+    ci = data.get("ci_status") or data.get("ci", {}).get("status")
+    if ci:
+        summary += f" · CI {ci}"
+    unread = data.get("unread", sum(not m["read"] and m["to"] == "lead" for m in data.get("messages", [])))
+    if unread:
+        summary += f" · {unread} " + T("未读", "unread")
+    lines = [heading + "  " + data["title"], summary]
+    for m in data.get("unresolved", []):
+        lines.append(T("待回复", "Reply needed") + f" · {m['sender']} → {m['to']} · {m['id']}")
     if data.get("estimate"):
         lines.append(T("首次执行预估下限（含启动开销）", "Initial estimate incl. startup") +
                      f" ~{data['estimate']:,} tokens")
@@ -146,6 +163,8 @@ def render(data):
         lines.append(f"  {t['id']:<15} {t['owner']:<7} {t['status']:<10} {t['title']}  {t['detail']}")
         if t.get("artifact"):
             lines.append("    " + t["artifact"])
+    for key, path in data.get("drafts", {}).items():
+        lines.append(T("重试前的草稿", "Draft before retry") + f" · {key} · {path}")
     if data.get("reason"):
         lines.append(data["reason"])
     return "\n".join(lines)

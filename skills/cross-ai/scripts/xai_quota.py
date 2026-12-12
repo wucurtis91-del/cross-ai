@@ -20,7 +20,7 @@
     snapshot(max_age=None)              -> {vendor: info}，vendor 是 claude / codex / agy，只含有缓存的几家
         info = {vendor, name, source, fetched_at, age(秒), plan, error, windows: [window], lowest: window | None}
         window 在缓存的字段之外多了 label（给人看的名字）和 reset_passed；已过重置时间的窗口
-        remaining_percent 按 100 算（记录是重置前的）。
+        remaining_percent 为兼容旧版按 100 算，reported_percent 保留旧读数。派单与推荐必须排除过期窗口。
     low_quota_note(host, threshold=None) -> str | None
         host 自己最紧的窗口剩余 ≤ 阈值（配置 quota_warn_percent，默认 15）时给一句提醒，
         带重置时间、另外两家剩多少、建议 cross-ai transfer --to <最宽裕的一家>；
@@ -220,7 +220,7 @@ def snapshot(max_age=None):
             continue
         t = parse_time(rec.get("fetched_at"))
         age = (now - t).total_seconds() if t else None
-        if max_age is not None and (age is None or age > max_age):
+        if max_age is not None and (age is None or age < -60 or age > max_age):
             continue
         windows = []
         for w in rec.get("windows") or []:
@@ -233,6 +233,7 @@ def snapshot(max_age=None):
             w = dict(w)
             r = parse_time(w.get("resets_at_iso"))
             w["reset_passed"] = bool(r and r <= now)
+            w["reported_percent"] = rem
             w["remaining_percent"] = 100.0 if w["reset_passed"] else rem
             w["label"] = window_label(w)
             windows.append(w)
@@ -568,10 +569,22 @@ def warn_threshold():
         return float(DEFAULT_WARN)
 
 
+def confirmed_lowest(snap, vendor, *, group_only=False):
+    """Return headroom only if every relevant window has a current observation."""
+    info = snap.get(vendor) or {}
+    windows = info.get("windows") or []
+    if vendor == "agy" and group_only:
+        windows, _ = group_split(windows, agy_quota_group())
+    if (not windows or info.get("error") or
+            any(w.get("reset_passed") or not 0 <= w["remaining_percent"] <= 100 for w in windows)):
+        return None
+    return min(windows, key=lambda w: w["remaining_percent"])
+
+
 def best_vendor(snap, exclude=()):
     """最紧的窗口也最宽裕的一家：(vendor, 剩余百分比)；没有数据返回 None。"""
     cands = [(v, info["lowest"]["remaining_percent"]) for v, info in snap.items()
-             if v in VENDORS and v not in exclude and info.get("lowest")]
+             if v in VENDORS and v not in exclude and confirmed_lowest(snap, v)]
     return max(cands, key=lambda x: x[1]) if cands else None
 
 
@@ -613,6 +626,9 @@ def _group_alternatives(snap, thr):
     _, others = group_split((snap.get("agy") or {}).get("windows"), agy_quota_group())
     zh, en = [], []
     for name, w in others.items():
+        if any(win.get("group", "") == name and win.get("reset_passed")
+               for win in snap["agy"]["windows"]):
+            continue
         gzh, gen = _GROUP_LABELS.get(name, (name or "?", name or "?"))
         pct = _pct(w["remaining_percent"])
         roomy = w["remaining_percent"] > thr
@@ -631,7 +647,8 @@ def _note_text(v, low, snap, thr):
     if v == "agy":
         azh, aen = _group_alternatives(snap, thr)
         zh, en = zh + azh, en + aen
-    others = [(o, judged_lowest(snap, o)["remaining_percent"]) for o in VENDORS if o != v and judged_lowest(snap, o)]
+    others = [(o, window["remaining_percent"]) for o in VENDORS
+              if o != v and (window := confirmed_lowest(snap, o, group_only=True))]
     if others:
         zh += "其他家：" + "，".join(f"{NAMES[o]} 剩 {_pct(p)}" for o, p in others) + "。"
         en += " Others: " + ", ".join(f"{NAMES[o]} {_pct(p)} left" for o, p in others) + "."
@@ -694,7 +711,8 @@ def _window_line(w, thr):
     pct, label = _pct(w["remaining_percent"]), w["label"]
     when = _when(w.get("resets_at_iso"))
     if w.get("reset_passed"):
-        return T(f"{label}：已过重置时间（{when}），现在应该是满的", f"{label}: past its reset ({when}), should be full again")
+        return T(f"{label} 已过预计重置时间（{when}），余量待刷新",
+                 f"{label} passed the scheduled reset ({when}). Awaiting a fresh reading.")
     if when:
         line = T(f"{label}：剩 {pct}，{when} 重置", f"{label}: {pct} left, resets {when}")
     elif w["remaining_percent"] >= 100:
@@ -719,7 +737,7 @@ def render(snap):
             lines.append(T(*_HINTS[v]))
         lines.append("")
     best = best_vendor(snap)
-    if best and sum(1 for v in VENDORS if (snap.get(v) or {}).get("lowest")) >= 2:
+    if best and sum(1 for v in VENDORS if confirmed_lowest(snap, v)) >= 2:
         lines.append(T(f"最宽裕：{NAMES[best[0]]}（最紧的窗口也还剩 {_pct(best[1])}）。",
                        f"Most headroom: {NAMES[best[0]]} (its tightest window still has {_pct(best[1])})."))
     return "\n".join(lines).rstrip()
@@ -761,15 +779,21 @@ def compact_line(data):
     snap = snapshot()
     live = claude_from_statusline(data)
     if live:
-        claude = [dict(w, reset_passed=False) for w in live["windows"]]
+        claude = [dict(w, reset_passed=bool((r := parse_time(w.get("resets_at_iso"))) and r <= _now()))
+                  for w in live["windows"]]
     else:
         claude = (snap.get("claude") or {}).get("windows") or []
     for w in claude:
         short = _WIN_SHORT.get(w["name"].replace("#2", ""), w["name"])
+        if w.get("reset_passed"):
+            parts.append(T(f"{short} 待刷新", f"{short} awaiting data"))
+            continue
         p = _pct(w["remaining_percent"]) + (" ⚠" if w["remaining_percent"] <= thr else "")
         parts.append(T(f"{short} 剩 {p}", f"{short} {p} left"))
     for v in ("codex", "agy"):
-        low = (snap.get(v) or {}).get("lowest")
+        low = confirmed_lowest(snap, v)
+        if not low and (snap.get(v) or {}).get("windows"):
+            parts.append(T(f"{NAMES[v]} 待刷新", f"{NAMES[v]} awaiting data"))
         if low:
             p = _pct(low["remaining_percent"]) + (" ⚠" if low["remaining_percent"] <= thr else "")
             parts.append(T(f"{NAMES[v]} 剩 {p}", f"{NAMES[v]} {p}"))

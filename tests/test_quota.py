@@ -363,6 +363,16 @@ class NoteTest(Base):
             self.assertIsNotNone(xq.low_quota_note("claude"))
             self.assertEqual(xq.low_quota_note("claude", threshold="bad"), None)  # 出错也只返回 None
 
+    def test_elapsed_windows_are_not_recommended_or_shown_as_confirmed(self):
+        past = xq.iso(datetime.now(timezone.utc) - timedelta(seconds=20))
+        self.write_cache("codex", [{"name": "5h", "remaining_percent": 2, "resets_at_iso": past}])
+        snap = xq.snapshot()
+        self.assertEqual(xq.best_vendor(snap), ("agy", 16))
+        self.assertNotIn("transfer --to codex", xq.low_quota_note("claude"))
+        self.assertNotIn("Codex 剩 100%", xq.compact_line({}))
+        self.assertIn("待刷新", xq.render(snap))
+        self.assertEqual(snap["codex"]["windows"][0]["reported_percent"], 2)
+
     def test_snapshot_passed_reset_and_max_age(self):
         past = xq.iso(datetime.now(timezone.utc) - timedelta(hours=1))
         self.write_cache("codex", [{"name": "5h", "remaining_percent": 2.0, "resets_at_iso": past}],

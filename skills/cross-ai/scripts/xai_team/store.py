@@ -42,11 +42,23 @@ def event(state, action, **data):
     state["history"] = state["history"][-500:]
 
 
+def unresolved(state):
+    active = {t.get("question") for t in state["tasks"] if t["status"] in ("waiting", "running")}
+    return [m for m in state["messages"] if m["kind"] == "question" and m["id"] in active
+            and not m.get("reply") and state["status"] != "cancelled"]
+
+
 def brief(state):
     s = {k: state[k] for k in ("version", "id", "title", "status", "updated", "project", "calls", "max_calls")}
     s["tasks"] = [{k: t[k] for k in ("id", "owner", "title", "status", "detail", "artifact")}
                   for t in state["tasks"]]
+    questions = unresolved(state)
+    pending = {m["sender"]: m["to"] for m in questions}
+    s.update(coordinator=state["coordinator"], unresolved_count=len(questions),
+             ci_status=state.get("ci", {}).get("status", ""))
     for t in s["tasks"]:
+        t["question_pending"] = t["id"] in pending
+        t["question_to_lead"] = pending.get(t["id"]) == "lead"
         t["detail"] = " ".join(t["detail"].split())[:150]
     s["verdict"] = state.get("verdict", "incomplete")
     s["total"] = len(s["tasks"])
@@ -87,10 +99,18 @@ def runs(project=None):
         if not RUN_ID.fullmatch(entry.name) or entry.is_symlink():
             continue
         s = xc.read_json(entry / "island.json")
-        if not isinstance(s, dict) or s.get("id") != entry.name or not isinstance(s.get("updated"), (int, float)):
-            continue
-        if project and read(entry.name)["cwd"] != str(Path(project).resolve()):
-            continue
+        healthy = (isinstance(s, dict) and s.get("id") == entry.name
+                   and isinstance(s.get("updated"), (int, float))
+                   and all(k in s for k in ("status", "completed", "total", "title")))
+        if project or not healthy or s["status"] == "running":
+            # A dashboard write may have failed after the primary run record was saved.
+            try:
+                state = observe(entry.name)
+                if project and state["cwd"] != str(Path(project).resolve()):
+                    continue
+                s = brief(state)
+            except (TeamError, TypeError, KeyError, AttributeError):
+                continue
         result.append(s)
     return sorted(result, key=lambda s: s["updated"], reverse=True)
 
@@ -156,7 +176,7 @@ def answer(state, mid, body=None):
         t = task(state, msg["sender"])
         require(t.get("question") == mid and t["status"] in ("waiting", "running"), "Stale question")
         if t["status"] == "running":
-            t.update(question=None, detail="Reply available")
+            t.update(question=None, detail=xc.T("已收到回复", "Reply available"))
             return reply
         t.update(status="pending", detail="", question=None)
         refresh(state)
@@ -164,6 +184,23 @@ def answer(state, mid, body=None):
             state["status"] = "ready"
             state["reason"] = ""
     return reply
+
+
+def deposit_reply(response):
+    """Let a read-only relay leave a receipt even if the coordinator pipe closes."""
+    run, key, did = (os.environ.get(k) for k in
+                     ("CROSS_AI_TEAM_ID", "CROSS_AI_TEAM_TASK", "CROSS_AI_DISPATCH"))
+    if not (run and key and did and response.get("ok") and response.get("answer")):
+        return
+    with edit(run) as state:
+        t = task(state, key)
+        require(not state.get("cancel") and t["kind"] in ("ask", "critique", "judge")
+                and t["status"] == "running" and t.get("dispatch") == did
+                and t["owner"] == response.get("target") and t.get("pid", os.getpid()) == os.getpid(),
+                "Inactive read-only assignment")
+        t["pending_reply"] = dict(dispatch=did, owner=t["owner"],
+                                  answer=xc.scrub(response["answer"])[0],
+                                  tokens=xc.as_int(response.get("tokens")), model=response.get("model"))
 
 
 def worker_identity(state):
@@ -197,10 +234,10 @@ def mailbox(state, args):
 
 
 def handoff(s):
-    return {**brief(s), "coordinator": s["coordinator"], "cwd": s["cwd"], "base": s["base"],
+    return {**brief(s), "cwd": s["cwd"], "base": s["base"],
+            "drafts": {t["id"]: t["draft"] for t in s["tasks"] if t.get("draft")},
             "reason": s["reason"], "remaining_calls": s["max_calls"] - s["calls"],
-             "unresolved": [m for m in s["messages"] if m["kind"] == "question" and not m.get("reply")
-                           and task(s, m["sender"]).get("question") == m["id"] and s["status"] != "cancelled"],
+             "unresolved": unresolved(s),
             "versions": {t["id"]: t["output"]["revision"] for t in s["tasks"] if t.get("output")},
             "next": [t["id"] for t in s["tasks"] if t["status"] not in ("cancelled", "done")]}
 
@@ -213,7 +250,8 @@ def observe(run, wait=0):
     while True:
         s = read(run)
         if s["status"] == "running" and not xc.pid_alive(s.get("pid")):
-            s.update(status="interrupted", reason="Coordinator stopped. Inspect workers before resume")
+            s.update(status="interrupted", reason=xc.T("协调进程已退出，继续前先检查仍在运行的成员",
+                                                     "Coordinator stopped. Inspect workers before resume"))
         if s["status"] != "running" or time.monotonic() >= end:
             return s
         time.sleep(.25)

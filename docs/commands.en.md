@@ -34,7 +34,7 @@ cross-ai ask --to agy --allow-cmd "git log" --allow-cmd pytest "Why is this test
 | `--skill NAME` | The task follows this skill: attach its SKILL.md for the other app (repeatable or comma separated) and, in read-only calls, let it read the skill's folder. Skills named in the task as `/NAME`, `$NAME` or "NAME skill" are attached automatically; `--no-auto-skill` turns that off. See [skills](#skills-the-three-apps-personal-skills) below |
 | `--timeout SECONDS` | How long to wait per app (default 900) |
 | `--background` | Run in the background and return a job ID right away |
-| `--out PATH` | Also save the answer to this file |
+| `--out PATH` | Save another copy of the reply. If saving fails, the command exits with code 1 and still prints available replies to stdout |
 
 How each app is run (details in [`references/vendors.md`](../skills/cross-ai/references/vendors.md), in Chinese):
 
@@ -87,6 +87,10 @@ cross-ai cancel 1203-0517
 
 `retry ID` runs in the foreground for eligible read-only `partial` jobs. It calls only missing targets, charges their usual quota and updates the same ID. It checks the prompt, attached content, model settings, Git revision and review patch before reusing replies. It cannot detect every change in files a peer read independently. Start a fresh job if those files changed. Writes, follow-ups, extra command permissions, `--out`, redacted inputs and omitted attachments prevent reuse.
 
+If a worker stops unexpectedly, use `result ID` to read replies already received. `result ID --json` includes them in `early` when final output is unavailable. A job can be `partial` yet ineligible for retry if a missing call might still be running or already billed.
+
+Only one retry can run per ID. Stop it in the terminal that launched it. If a pipe closes or the command is interrupted, check `status ID` and `result ID` before starting another call. A retry interrupted after dispatch is reported as `interrupted`. The CLI refuses another retry to prevent duplicate charges.
+
 Jobs live in `~/.cross-ai/jobs/` (spec, output, error output; up to 50 finished jobs plus ongoing jobs). The background process is detached from the terminal in its own process group, and `cancel` stops the whole group. The "Estimated cost" line goes to the job's error output (`status` shows the last lines, `result` prints it to standard error). On Windows it uses a new process group and `taskkill /T`; experimental and untested.
 
 ## transfer: continue a conversation in another app
@@ -125,9 +129,11 @@ None of this calls a model or spends quota:
 
 | | Source |
 |---|---|
-| Codex | The `rate_limits` Codex writes into its own session logs (`rollout-*.jsonl`); the newest across the last 30 logs. Available after one Codex turn; the numbers are from that moment, and a window past its reset time counts as full |
+| Codex | The `rate_limits` Codex writes into its own session logs (`rollout-*.jsonl`); the newest across the last 30 logs. Only windows reported in that record are displayed. A passed reset time requires a new reading |
 | Antigravity | `agy usage --output-format json` (starts a process, ~2–3 s), grouped by model (Gemini, Claude/GPT), each group with a 5-hour and a weekly window |
 | Claude | `cross-ai statusline`: every time the Claude Code CLI refreshes its status line, it passes JSON with `rate_limits` to the status line command (only with a subscription login). Otherwise the history of the [CodexBar](https://github.com/steipete/CodexBar) menu bar app (macOS); `--claude` asks the CodexBar CLI to read live |
+
+`quota --refresh` rereads local data. It cannot force a quota reset. The display flags windows awaiting a new reading after a scheduled reset. Teams using `--min-quota` pause until relevant windows have current readings. JSON preserves the last observation as `reported_percent`. When `reset_passed` is true, the legacy `remaining_percent` field still returns 100 for compatibility. Treat the balance as unknown until refreshed.
 
 `statusline install` sets `statusLine` in `~/.claude/settings.json` to `cross-ai statusline` (after a backup). Your previous status line command is saved as config `statusline_chain` and still runs with the same input and still shows; without one, it prints "model · context · each window left · the other two apps left". `uninstall` restores your previous setting. The cache lives in `~/.cross-ai/quota/`.
 

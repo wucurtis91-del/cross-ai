@@ -83,10 +83,10 @@ def _head(directory):
 
 def _clean(directory, ignored=False):
     # Git status omits skip-worktree and assume-unchanged entries. Refuse to
-    # verify or remove a workspace whose files Git cannot fully account for.
+    # retry, verify or remove a workspace Git cannot fully account for.
     flags = _git(directory, "ls-files", "-v", "-z").stdout
     if re.search(rb"(?:^|\0)[Sa-z] ", flags):
-        return False
+        raise WorkspaceError("Cannot inspect skip-worktree or assume-unchanged files")
     opts = ["--ignored=matching"] if ignored else []
     return not _git(directory, "status", "--porcelain=v1", "-z", "--untracked-files=all",
                     "--ignore-submodules=none", *opts).stdout
@@ -158,7 +158,7 @@ def _scope(files, paths):
             raise WorkspaceError(f"Outside task scope: {name}")
 
 
-def _plain(directory):
+def _plain(directory, *, names_only=False):
     """Hash ordinary output files only, never follow links to unrelated data."""
     digest = hashlib.sha256()
     files = []
@@ -171,6 +171,8 @@ def _plain(directory):
                 walk(path)
             elif stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
                 files.append(name)
+                if names_only:
+                    continue
                 digest.update(name.encode() + b"\0")
                 digest.update(f"{st.st_mode}:{st.st_size}:".encode())
                 with path.open("rb") as f:
@@ -310,6 +312,91 @@ def prepare(cwd, base, run_dir, task_id):
     with slot.lock():
         slot.prepare()
         return str(slot.work)
+
+
+@_public
+def same_content(cwd, base, revision, previous):
+    """A rewritten Git commit can have exactly the same tree as an older repair."""
+    if not isinstance(previous, list):
+        raise WorkspaceError("Expected previous revisions")
+    revisions = [_oid(value) for value in [revision, *previous]]
+    if not base:
+        return revision in previous
+    trees = _value(cwd, "rev-parse", *[value + "^{tree}" for value in revisions]).splitlines()
+    if len(trees) != len(revisions):
+        raise WorkspaceError("Cannot compare repair revisions")
+    return trees[0] in trees[1:]
+
+
+_DRAFT_BYTES = 8 * 1024 * 1024
+_PRIVATE_PATH = re.compile(
+    r"(?i)(?:^|/)(?:\.env(?:\..*)?|\.ssh|\.aws|\.netrc|\.npmrc|\.pypirc|id_(?:rsa|ed25519)|"
+    r"credentials?(?:\..*)?|secrets?(?:\..*)?|.*\.(?:key|pem|p12|pfx))(?:$|/)")
+
+
+def _draft(slot, paths):
+    """Preserve interrupted work without moving the checkout or changing its index."""
+    if slot.base:
+        if _clean(slot.work):
+            return ""
+        head = _head(slot.work)
+        files = _changed(slot.work, head)
+    else:
+        head = ""
+        _, files = _plain(slot.work, names_only=True)
+        if not files:
+            return ""
+    _scope(files, paths)
+    if len(files) > 256:
+        raise WorkspaceError("Too many files for a retry backup. Save the draft manually")
+    deleted, remaining = [], _DRAFT_BYTES
+    with tempfile.TemporaryDirectory(dir=slot.run) as temp:
+        stage = Path(temp) / "snapshot"
+        content = stage / "files"
+        content.mkdir(parents=True, mode=0o700)
+        for name in files:
+            if _PRIVATE_PATH.search(name) or xc.SECRET_RE.search(name):
+                raise WorkspaceError("Sensitive filename. Move the file out before retrying")
+            source = slot.work / name
+            if not os.path.lexists(source):
+                deleted.append(name)
+                continue
+            info = source.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or source.resolve() != source:
+                raise WorkspaceError(f"Unsupported draft file: {name}")
+            if info.st_size > remaining:
+                raise WorkspaceError("Retry backup exceeds 8 MiB. Save the draft manually")
+            with source.open("rb") as f:
+                if not os.path.samestat(info, os.fstat(f.fileno())):
+                    raise WorkspaceError("Draft changed during backup")
+                data = f.read(info.st_size + 1)
+                if len(data) != info.st_size or info.st_mtime_ns != os.fstat(f.fileno()).st_mtime_ns:
+                    raise WorkspaceError("Draft changed during backup")
+            remaining -= len(data)
+            if b"\0" in data or xc.SECRET_RE.search(data.decode("utf-8", "replace")):
+                raise WorkspaceError(f"Binary or sensitive draft. Move it out before retrying: {name}")
+            target = content / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            target.chmod(0o700 if info.st_mode & 0o111 else 0o600)
+        xc.write_json(stage / "manifest.json", {"head": head, "deleted": deleted})
+        digest, _ = _plain(stage)
+        saved = _inside(_folder(_folder(slot.run, "drafts"), slot.task), digest)
+        if not saved.exists():
+            stage.rename(saved)
+        elif _plain(saved)[0] != digest:
+            raise WorkspaceError("Saved draft was edited. Move it aside before retrying")
+        return str(saved)
+
+
+@_public
+def prepare_write(cwd, base, run_dir, task_id, paths=()):
+    """Return the assigned directory and a private backup path on resumed edits."""
+    slot = _Slot(cwd, base, run_dir, task_id)
+    with slot.lock():
+        existing = slot.meta.exists()
+        slot.prepare()
+        return str(slot.work), _draft(slot, paths) if existing else ""
 
 
 @_public

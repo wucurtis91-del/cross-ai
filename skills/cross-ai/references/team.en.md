@@ -61,3 +61,11 @@ cross-ai team run ID --write --check 'python3 -m unittest discover -s tests'
 Only run with authorization and trusted projects and checks. Supply `--write` and `--check` again when resuming edits. Repeat `--check` for multiple commands. Checks run without shell expansion. Non-Git output directories start empty. Git worktrees separate files and share credentials, networking, databases, ports and Git refs. Path restrictions apply at collection. They cannot prevent external effects while a command runs. Conflicts stop integration. The scheduler never pushes or merges into the original project.
 
 For the same verified commit already on GitHub, run `team ci ID --revision FULL_SHA --wait 120`. Add `--task parser` to route a confirmed failure when there are multiple possible authors. Review the failure before resuming edits and checks. Recheck each new revision.
+
+## Recover after an interruption
+
+1. Inspect `cross-ai team handoff ID` and `cross-ai team status ID --wait 30`. Changing the coordinator leaves the current scheduler running. Handoff lists unresolved questions even after acknowledgment. Use `team inbox ID --all` for the message text.
+2. Check for live workers before resuming the entire workflow with `team resume ID`. Live workers prevent recovery. A completed, persisted response for a matching read-only question, critique or synthesis can be recovered without another call. Inspect interrupted edits, formal reviews and verification steps separately. A missing receipt cannot establish whether the provider charged for a call.
+3. Inspect the original workspace before retrying edits. Dispatch first backs up eligible unfinished work. Find its path with `team handoff ID`. A preflight rejection due to sensitive data, scope or backup limits costs no new call. Inspect `dispatched`, `model`, `tokens` and `counted_tokens` in the `attempts` returned by `team status ID --json`. Counted tokens can include estimates when reported usage is unavailable.
+4. Runs with `--min-quota` wait for a fresh reading when a reset time passes. `quota --refresh` rereads available records. A new provider reading establishes the remaining balance.
+5. Once remote checks are requested, pending or unknown CI results block completion. Recheck the same revision with the suggested `team ci` command. Resuming alone cannot confirm a remote check.

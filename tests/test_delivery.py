@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_relay_safety import Base
+from test_relay_safety import Base, SCRIPT
 from test_sync_robust import Base as SyncBase
 import cross_ai
 
@@ -124,6 +124,47 @@ TARGET = {"key":"gated","name":"Gated","run":run}
             flag.touch()
             self.wait_job(j)
 
+    def test_out_save_failure_keeps_the_delivered_answer(self):
+        job = self.start("ask", "--to", "claude,agy", "--out", str(self.home), "EMPTY-PLEASE")
+        state = self.wait_job(job)
+        self.assertEqual(state["status"], "partial")
+        self.assertEqual(state["exit"], 1)
+        p = self.run_xai("result", job, check=1)
+        self.assertIn("FAKE-CLAUDE", p.stdout)
+        self.assertIn("--out", p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+        self.run_xai("retry", job, check=2)
+        self.assertEqual(len(self.calls("claude")), 1)
+
+    def test_aborted_review_retains_visible_evidence_without_blind_replay(self):
+        plugins = self.home / ".cross-ai" / "plugins"
+        plugins.mkdir(parents=True)
+        (plugins / "abort.py").write_text("""
+import os, time
+from pathlib import Path
+def run(prompt, opts):
+    jobs = Path.home() / '.cross-ai/jobs'
+    for _ in range(400):
+        if list(jobs.glob('*.progress')):
+            os._exit(17)  # exit only the fake CLI worker after the other reply arrived
+        time.sleep(.02)
+    raise RuntimeError('expected one reply')
+TARGET = {"key":"abort","name":"Abort","run":run}
+""")
+        job = self.start("review", "--to", "codex,abort", cwd=self.repo())
+        state = self.wait_job(job)
+        self.assertEqual(state["exit"], 17)
+        self.assertEqual(state["status"], "partial")
+        data = json.loads(self.run_xai("result", job, "--json", check=1).stdout)
+        self.assertEqual(data["outcome"]["missing"], ["abort"])
+        self.assertEqual(data["outcome"]["verdict"], "incomplete")
+        self.assertIn("off-by-one", self.run_xai("result", job, check=1).stdout)
+        log = self.home / ".cross-ai/calls.jsonl"
+        self.assertTrue(log.exists(), "the completed review should be accounted for before other peers finish")
+        self.assertEqual([json.loads(line)["to"] for line in log.read_text().splitlines()], ["codex"])
+        self.run_xai("retry", job, check=2)
+        self.assertEqual(len(self.calls("codex")), 1)
+
     def test_second_writer_blocked_within_git_worktree_but_reader_allowed(self):
         repo = self.repo()
         for sub in ("left", "right"):
@@ -156,10 +197,113 @@ def run(prompt, opts):
     flag.write_text((flag.read_text() if flag.exists() else '')+'x')
     if not (Path.home() / 'ready').exists():
         return {"ok":False, "error":"temporarily offline"}
+    if (Path.home() / 'hold').exists():
+        import time
+        (Path.home() / 'sent').touch()
+        for _ in range(400):
+            if not (Path.home() / 'hold').exists():
+                break
+            time.sleep(.02)
+    if (Path.home() / 'block-commit').exists():
+        import os
+        job = next((Path.home()/'.cross-ai/jobs').glob('*.json'))
+        job.with_name(job.name + '.' + str(os.getpid()) + '.tmp').mkdir()
+    if (Path.home() / 'large').exists():
+        return {"ok":True, "answer":"recovered" + "x" * 70000}
     report = {"verdict":"approve", "summary":"checked", "findings":[], "missing_context":[]}
     return {"ok":True, "answer":json.dumps(report) if "<output_contract>" in prompt else "recovered"}
 TARGET = {"key":"later","name":"Later","run":run}
 """)
+
+    def held_retry(self, job):
+        (self.home / "hold").touch()
+        (self.home / "ready").touch()
+        proc = subprocess.Popen([sys.executable, str(SCRIPT), "retry", job, "--json"], env=self.env, cwd=self.home,
+                                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(proc.__exit__, None, None, None)
+        self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+        deadline = time.monotonic() + 6
+        while not (self.home / "sent").exists() and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertTrue((self.home / "sent").exists())
+        return proc
+
+    def test_concurrent_retry_shows_one_live_dispatch(self):
+        job = self.start("ask", "--to", "codex,later", "compare")
+        self.wait_job(job)
+        proc = self.held_retry(job)
+        self.run_xai("retry", job, check=2)
+        self.run_xai("cancel", job, check=2)  # never signal an old or unrelated process group
+        status = json.loads(self.run_xai("status", job, "--json", check=0).stdout)
+        self.assertEqual(status["status"], "running")
+        self.assertEqual(status["outcome"]["delivered"], 1)
+        self.assertIn("FAKE-CODEX", self.run_xai("result", job, "--json", check=3).stdout)
+        (self.home / "hold").unlink()
+        out, err = proc.communicate(timeout=8)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(json.loads(out)["outcome"]["status"], "done")
+        self.assertEqual((self.home / "calls").read_text(), "xx")
+        self.assertEqual(len(self.calls("codex")), 1)
+
+    def test_retry_killed_after_send_never_replays_an_uncertain_charge(self):
+        job = self.start("ask", "--to", "codex,later", "compare")
+        self.wait_job(job)
+        proc = self.held_retry(job)
+        proc.kill()
+        proc.communicate(timeout=8)
+        (self.home / "hold").unlink()
+        self.run_xai("retry", job, check=2)
+        data = json.loads(self.run_xai("result", job, "--json", check=1).stdout)
+        self.assertEqual(data["status"], "interrupted")
+        self.assertIn("FAKE-CODEX", str(data))
+        self.assertEqual((self.home / "calls").read_text(), "xx")
+
+    def test_retry_output_save_failure_cannot_repeat_a_completed_charge(self):
+        job = self.start("review", "--to", "codex,later", cwd=self.repo())
+        self.wait_job(job)
+        (self.home / "ready").touch()
+        out = self.jobs / (job + ".out")
+        out.unlink()
+        out.mkdir()  # replace fails even on machines that ignore file permissions
+        result = self.run_xai("retry", job, "--json", check=0)
+        self.assertEqual(json.loads(result.stdout)["outcome"]["status"], "done")
+        self.assertNotIn("Traceback", result.stderr)
+        self.run_xai("retry", job, check=2)
+        self.assertEqual((self.home / "calls").read_text(), "xx")
+        data = json.loads(self.run_xai("result", job, "--json", check=0).stdout)
+        self.assertIn("checked", data["stdout"])
+        self.assertIn("checked", self.run_xai("result", job, check=0).stdout)
+
+    def test_failed_final_job_record_preserves_replies_and_blocks_replay(self):
+        job = self.start("ask", "--to", "codex,later", "compare")
+        self.wait_job(job)
+        (self.home / "ready").touch()
+        (self.home / "block-commit").touch()
+        p = self.run_xai("retry", job, "--json", check=1)
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertIn("recovered", p.stdout)
+        self.run_xai("retry", job, check=2)
+        receipt = json.loads(self.run_xai("result", job, "--json", check=1).stdout)
+        self.assertEqual(receipt["status"], "interrupted")
+        self.assertEqual(receipt["outcome"]["delivered"], 2)
+        self.assertIn("recovered", str(receipt["early"]))
+        self.assertEqual((self.home / "calls").read_text(), "xx")
+
+    def test_closed_output_pipe_does_not_repeat_a_completed_retry(self):
+        job = self.start("ask", "--to", "codex,later", "compare")
+        self.wait_job(job)
+        (self.home / "ready").touch()
+        (self.home / "large").touch()
+        rfd, wfd = os.pipe()
+        os.close(rfd)
+        with os.fdopen(wfd, "w") as sink:
+            p = subprocess.run([sys.executable, str(SCRIPT), "retry", job, "--json"], env=self.env, cwd=self.home,
+                               text=True, stdout=sink, stderr=subprocess.PIPE, timeout=10)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertNotIn("Traceback", p.stderr)
+        self.run_xai("retry", job, check=2)
+        self.assertIn("recovered", self.run_xai("result", job, check=0).stdout)
+        self.assertEqual((self.home / "calls").read_text(), "xx")
 
     def test_retry_only_missing_reply_then_refuse_duplicate_retry(self):
         j = self.start("ask", "--to", "codex,later", "-", stdin="from stdin")
