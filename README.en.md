@@ -7,6 +7,8 @@
 Lets **Claude Code, Codex and Antigravity** call each other and hand work over to each other, and know what you just discussed in the other two.
 Only each vendor's **official CLI** and your own logins: no token forwarding, no proxies, no account rotation.
 
+Try `cross-ai team plan` for an offline preview. See the [team guide](skills/cross-ai/references/team.en.md) and [workspace and verification guide](docs/team-workspaces.en.md) for assignments, councils and parallel development.
+
 ![cross-ai demo: halfway through a change in Codex, you switch to Claude Code; the first message gets Codex's handoff card and a quota note attached by the hook; then the quota of all three, and the whole conversation moved to Codex](docs/demo/demo.en.gif)
 
 <sub>The terminal output in the animation is what cross-ai really prints ([docs/demo/make_demo.py](docs/demo/make_demo.py) runs it against the test fakes in a temporary folder); the conversation and quota numbers are made up.</sub>

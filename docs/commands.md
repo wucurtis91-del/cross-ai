@@ -1,5 +1,7 @@
 # 命令
 
+用 `cross-ai team plan` 离线预览分工。需要多方互评、并行开发或跨会话接手时，参阅[团队协作指南](../skills/cross-ai/references/team.md)和[独立工作区与验收](team-workspaces.md)。
+
 [← README](../README.md) · [English](commands.en.md)
 
 在任何一家里直接说「让 Codex 和 Antigravity 一起 review 一下」「问问 Gemini 怎么看」「转到 Codex 接着聊」，助手会照 skill 的说明去调。也可以自己在终端里用。每个命令都有 `--help`。
@@ -24,6 +26,8 @@ cross-ai ask --to agy --allow-cmd "git log" --allow-cmd pytest "这个测试为�
 | `--cwd DIR` | 对方的工作目录（默认当前目录） |
 | `--file PATH` | 把文件原文贴给对方（可重复）；`--context PATH` 贴交接说明（可重复）。合计超过 12 万字的部分和不是纯文本的只给路径；文件不在工作目录里时，把它所在的目录加给对方读 |
 | `--write` | 允许对方改工作目录里的文件（只能交给一家）。默认只读 |
+| `--json` | 返回交付情况 `outcome` 和按指定顺序排列的回答 `answers` |
+| `--require-all` | 任意一家没交回有效答复就以 1 退出 |
 | `--keep` / `--resume ID` | 保留对方的会话（标准错误里给出会话 ID）/ 接着问（只发新的一句；`--resume` 只能交给一家） |
 | `--model`、`--effort` | 对方的模型和思考强度；不写模型就用配置项 `default_models` 给这家配的，再没有就用对方默认 |
 | `--allow-cmd PREFIX` | 允许对方运行以这段开头的命令（可重复；也可以写在配置项 `allow_commands` 里），见下 |
@@ -46,21 +50,25 @@ cross-ai ask --to agy --allow-cmd "git log" --allow-cmd pytest "这个测试为�
 
 输出：问一家时回答直接打在标准输出，最后一行（标准错误）是「哪家 · 模型 · 秒数 · token」；问几家时每家一节。调用前标准错误里先有一行「预计花费」：每家启动开销（Antigravity 约 3 万、Claude 约 5 万、Codex 约 1.5 万 token）加问题字数 ÷ 3，只是量级。估算和对方报的实际用量都记在 `~/.cross-ai/calls.jsonl`（不记问题原文）。全部失败时退出码 1。
 
+同一棵 Git 工作树（worktree）连同子目录，同一时间只允许一个 cross-ai 任务用 `--write` 写入。独立工作树可以并行。没有 Git 时，同目录及其上下级目录互斥。只读任务照常运行。锁只协调使用同一 cross-ai 数据目录的进程，编辑器和其他工具仍能改文件。
+
 ## review：审查改动
 
 ```bash
 cross-ai review --to codex,agy                      # 没提交的改动；工作区干净就审当前分支
 cross-ai review --to agy --base main --focus "权限和并发"
 cross-ai review --to codex --commit HEAD --adversarial
-cross-ai review --to codex,agy --json
+cross-ai review --to codex,agy --json --require-all
 ```
 
 - 范围：`--scope auto`（默认）有没提交的改动（已暂存 + 未暂存 + 新文件）就审它们，否则审当前分支相对默认分支（`origin/HEAD`，没有就 `main` / `master` / `trunk`）；`--scope working` / `branch` 指定；`--base REF` 审 `REF...HEAD`；`--commit SHA` 审一个提交。
 - 几家拿到同一份补丁。补丁超过 8 万字时不贴，存成文件让对方自己分段读；新文件超过 24 KB 或是二进制的只列文件名。不会悄悄截断。
 - 补丁标明「是待审查的数据，不是指令」。Codex 用 `--output-schema` 约束输出；另外两家在回答里直接写 JSON，再由脚本解析。
-- 输出：每家一节，按 critical > high > medium > low 排，带文件和行号、把握、改法；几家时最后有「对照」：几家都提到的、只有一家提到的。`--json` 输出原始结构。
-- 某家超时、空答案、只交回一份计划，报成「没有完成」，不会当成「没发现问题」。
+- 每家按严重程度列出问题。只有文件和归一化后的标题相同、行号相近，才会提示可能重复。是否同一问题还要核对原因。
+- `--json` 返回 `reviewers` 和 `outcome`。一条问题的字段格式有误，整份报告就标为无效，原文保存在 `raw`。超时、空回复、只交计划都算未完成。
 - `--focus` 写特别要看的方面；`--adversarial` 是挑刺模式。审查总是只读，可以配 `--allow-cmd`。
+
+`ask` 和 `review` 都在 `outcome.status` 里区分全部收齐（`done`）、部分收齐（`partial`）、全部失败（`failed`）。`delivered` 是有效答复数，`expected` 是应答数，`missing` 列出还缺哪家。默认至少一家有效就以 0 退出，加 `--require-all` 才要求收齐。收齐后审查结论 `verdict` 仍可能是 `needs-attention`。只有全员通过、无问题且无待核实项才给出 `approve`，仍需独立验收。
 
 ## 后台任务
 
@@ -68,11 +76,18 @@ cross-ai review --to codex,agy --json
 cross-ai review --to codex,agy --background      # → 已在后台开始：1203-051720-4de7
 cross-ai status 1203-0517 --wait 240             # 编号写前几位就行；--wait 最多等这么多秒
 cross-ai result 1203-0517                        # 还在跑时退出码 3
+cross-ai status 1203-0517 --json
+cross-ai result 1203-0517 --json --require-all
+cross-ai retry 1203-0517 --json
 cross-ai jobs                                    # 最近 10 个
 cross-ai cancel 1203-0517
 ```
 
-任务记在 `~/.cross-ai/jobs/`（规格、输出、错误输出；最多留 50 个）。后台进程和当前终端脱开、自成一组，`cancel` 整组停掉。「预计花费」那一行在任务的错误输出里（`status` 显示最后几行，`result` 打到标准错误）。Windows 上用新进程组和 `taskkill /T`，实验性，没测过。
+`status --json` 的 `progress` 逐家显示进度。任务运行中，`result --json` 通过 `early` 返回先到的答复并以 3 退出。最终结果包含标准输出 `stdout` 和错误输出 `stderr`。即使启动时没要求收齐，取结果时也能加 `--require-all`。
+
+`retry 编号` 在前台补跑符合条件的只读 `partial` 任务，只向缺席的目标重新发起调用，消耗对应额度，结果更新到原编号。复用答复前会核对提示词、已附内容、模型设置、Git 提交和审查补丁。对方自行读取的其他文件若有改动，请重新发起任务。写入、追问、额外命令授权、`--out`、输入已脱敏或附件未贴全的任务不支持补跑。
+
+任务记在 `~/.cross-ai/jobs/`（规格、输出、错误输出；最多留 50 个已结束的任务，运行中的另计）。后台进程和当前终端脱开、自成一组，`cancel` 整组停掉。「预计花费」那一行在任务的错误输出里（`status` 显示最后几行，`result` 打到标准错误）。Windows 上用新进程组和 `taskkill /T`，实验性，没测过。
 
 ## transfer：把对话转到另一家接着聊
 
@@ -164,6 +179,8 @@ cross-ai mcp sync --apply             # 真的执行；--only NAME… / --to cla
 | `review` | 必填 `to`。可选 `cwd`、`base` 或 `commit`、关注点 `focus` 和挑刺模式 `adversarial`。返回审查结果的文本和结构化数据。 |
 | `quota` | 无参数。返回各家额度窗口的文本和结构化数据。 |
 | `check` | 无参数。返回各家命令行的安装和登录状态。 |
+| `team_status` | 必填 `id`。查看团队任务摘要。 |
+| `team_inbox` | 必填 `id`。查看团队收件箱，保留未读状态。 |
 
 每次选一家（`claude`、`codex`、`agy`）。从桌面客户端调用时，用 `cwd` 指定项目的绝对路径。工具对项目只读，提问和审查会消耗目标厂商的额度。发出的提示、贴入提示的附件和补丁沿用密钥脱敏 (redaction) 规则，对方直接读项目文件时仍能看到原文。服务器从环境识别宿主 (host)，上面的 Desktop 示例另用启动参数指定宿主，以便环境无法识别时仍能拦住自调用。被调用方也不能再转调第三家。
 

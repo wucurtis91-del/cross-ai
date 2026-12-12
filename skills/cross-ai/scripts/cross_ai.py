@@ -34,7 +34,7 @@ import sys
 import tempfile
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -43,6 +43,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import xai_common as xc  # noqa: E402
+import xai_delivery as delivery  # noqa: E402
 from xai_common import (DEPTH_ENV, INSTALL_HINTS, MARK, T, child_env, detect_host, die, find_bin,  # noqa: E402,F401
                         install_hint, need, note, now_iso, run, scrub, tail)
 
@@ -418,7 +419,7 @@ def run_claude(prompt, o):
     u = d.get("usage") or {}
     tokens = sum(int(u.get(k) or 0) for k in ("input_tokens", "cache_creation_input_tokens",
                                                 "cache_read_input_tokens", "output_tokens"))
-    ok = not d.get("is_error") and bool(answer)
+    ok = p.returncode == 0 and not d.get("is_error") and bool(answer)
     err = ""
     if not ok:
         err = answer or tail(p.stderr) or T("Claude 没有返回内容", "Claude returned nothing")
@@ -485,11 +486,11 @@ def run_agy(prompt, o):
         return _result("agy", False, error=tail(p.stderr or p.stdout))
     answer = (d.get("response") or "").strip()
     u = d.get("usage") or {}
-    ok = d.get("status") == "SUCCESS" and bool(answer)
+    ok = p.returncode == 0 and d.get("status") == "SUCCESS" and bool(answer)
     incomplete = ""
     if d.get("status") == "SUCCESS" and not answer:
         ok, incomplete = False, T("没有回答（多半是某个工具调用被拒了）", "no answer (probably a tool call was refused)")
-    elif ok and not o.write and AGY_STUB_RE.search(answer) and len(answer) < 2500:
+    elif ok and AGY_STUB_RE.search(answer) and len(answer) < 2500:
         ok, incomplete = False, T("只交回了一份计划、在等人点 Proceed，没真正做",
                                   "returned only a plan waiting for someone to click Proceed; did not do the work")
     err = "" if ok else (incomplete or answer or tail(p.stderr) or json.dumps(d, ensure_ascii=False)[:800])
@@ -636,20 +637,50 @@ def announce_costs(targets, prompt, opts_for):
     return est
 
 
-def run_many(targets, prompt, opts_for):
-    """几家同时跑，同一份输入。调用前先说花费。返回结果列表（顺序同 targets）。"""
+def run_many(targets, prompt, opts_for, *, review=False, expected=None):
+    """Publish each reply on arrival, then return in the requested order."""
     est = announce_costs(targets, prompt, opts_for)
 
     def one(t):
-        t0 = time.time()
-        r = RUNNERS[t](prompt, opts_for(t))
-        r["seconds"] = round(time.time() - t0, 1)
+        t0 = time.monotonic()
+        try:
+            r = RUNNERS[t](prompt, opts_for(t))
+        except SystemExit:
+            if len(targets) == 1:
+                raise
+            r = _result(t, False, error=T("无法启动命令，请查看错误输出。", "Cannot launch command. Check stderr."))
+        except (OSError, ValueError, AttributeError, TypeError, OverflowError) as exc:
+            r = _result(t, False, error=scrub(str(exc))[0])
+        for key in ("answer", "error", "incomplete"):
+            r[key] = xc.fix_surrogates(scrub(r.get(key))[0])
+        if review:
+            r["review"] = parse_review(r["answer"]) if r["ok"] else None
+            if r["ok"] and not r["review"]:
+                r.update(ok=False, raw=r["answer"], incomplete=T("审查格式无效", "invalid review format"),
+                         error=T("无法验证审查结果，以下保留原文。", "Could not validate review. Original reply follows."))
+        r["seconds"] = round(time.monotonic() - t0, 1)
         r["est_tokens"] = est[t]
         return r
     if len(targets) == 1:
         return [one(targets[0])]
+    got = {}
     with ThreadPoolExecutor(max_workers=len(targets)) as ex:
-        return list(ex.map(one, targets))
+        pending = {ex.submit(one, t): t for t in targets}
+        for future in as_completed(pending):
+            got[pending[future]] = future.result()
+            if len(got) < len(targets) and os.environ.get(xc.JOB_ENV):
+                delivery.record(JOBS, expected or targets, list(got.values()), review)
+    return [got[t] for t in targets]
+
+
+def finish_delivery(args, summary):
+    if summary["status"] == "partial":
+        n, total = summary["delivered"], summary["expected"]
+        missing = _sep().join(summary["missing"])
+        note(T(f"仅收齐 {n}/{total} 份结果，未完成的有 {missing}。",
+               f"Partial delivery ({n}/{total}). Missing {missing}."))
+    if summary["status"] == "failed" or (summary["missing"] and getattr(args, "require_all", False)):
+        sys.exit(1)
 
 
 def footer(r):
@@ -843,6 +874,7 @@ def cmd_ask(args, *, prompt_text=None):
     text, redacted = scrub(text)
     sparts, sdirs, n = skill_parts(skills, host)
     redacted += n
+    skipped = []
     if args.resume:
         prompt, extra_dirs = T(f"{MARK} 追问：\n{text.strip()}\n", f"{MARK} Follow-up:\n{text.strip()}\n"), []
         if sparts:
@@ -850,7 +882,6 @@ def cmd_ask(args, *, prompt_text=None):
     else:
         parts = header(host, args.write) + [T(f"工作目录：{cwd}", f"Working directory: {cwd}"), "", T("## 任务", "## Task"),
                                             text.strip()] + sparts
-        skipped = []
         extra_dirs, n = attach_files(parts, ((T("交接说明", "Handoff notes"), args.context or []),
                                              (T("文件", "File"), args.file or [])), cwd, skipped)
         redacted += n
@@ -873,9 +904,18 @@ def cmd_ask(args, *, prompt_text=None):
                     args.keep, args.resume, allow=allow)
 
     prompt, _ = scrub(prompt)  # Includes filenames and paths in the assembled prompt.
-    results = run_many(targets, prompt, opts_for)
-    for r in results:
+    cached = delivery.replay_cache(args, targets, cwd, prompt, allow,
+                                   unsafe=bool(skipped or redacted))
+    guard = delivery.workspace_lock(cwd) if args.write else contextlib.nullcontext(True)
+    with guard as acquired:
+        if not acquired:
+            die(T("已有任务正在写入这个工作区。请等它完成，或指定独立工作树。",
+                  "Another writer owns this workspace. Wait for it to finish or use a separate worktree."))
+        fresh = run_many([t for t in targets if t not in cached], prompt, opts_for, expected=targets)
+    for r in fresh:
         log_call("ask", host, r, cwd, len(prompt), opts_for(r["target"]))
+    combined = {**cached, **{r["target"]: r for r in fresh}}
+    results = [combined[t] for t in targets]
     single = len(results) == 1
     out_text = []
     for r in results:
@@ -888,7 +928,10 @@ def cmd_ask(args, *, prompt_text=None):
             out_text.append(body)
     if args.out and out_text:
         Path(args.out).expanduser().write_text("\n\n".join(out_text) + "\n", encoding="utf-8")
-    if out_text:
+    summary = delivery.record(JOBS, targets, results, final=True, args=args)
+    if getattr(args, "ask_json", False):
+        print(json.dumps({"outcome": summary, "answers": results}, ensure_ascii=False))
+    elif out_text:
         print("\n\n".join(out_text), flush=True)
     for r in results:
         if r["ok"]:
@@ -900,8 +943,7 @@ def cmd_ask(args, *, prompt_text=None):
         elif single:
             secs = r.get("seconds", 0)
             note(T(f"{NAMES[r['target']]} 调用失败（{secs:.0f} 秒）：\n{r['error']}", f"{NAMES[r['target']]} call failed ({secs:.0f} s):\n{r['error']}"))
-    if not any(r["ok"] for r in results):
-        sys.exit(1)
+    finish_delivery(args, summary)
 
 
 def resolve_cwd(value):
@@ -1070,6 +1112,13 @@ def review_prompt(info, host, focus, adversarial, patch_file, inline, skill_bloc
     return scrub("\n".join(parts) + "\n")[0]  # Also covers focus, refs and filenames.
 
 
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate review field")
+    return fields
+
+
 def parse_review(answer):
     text = (answer or "").strip()
     cands = [text]
@@ -1080,22 +1129,44 @@ def parse_review(answer):
         cands.append(text[text.index("{"): text.rindex("}") + 1])
     for c in cands:
         try:
-            d = json.loads(c)
-        except json.JSONDecodeError:
+            d = json.loads(c, object_pairs_hook=_unique_fields)
+            # Escaped single UTF-16 surrogates break JSON stdout and text rendering.
+            json.dumps(d, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (ValueError, RecursionError):
             continue
-        if isinstance(d, dict) and isinstance(d.get("findings"), list):
-            findings = []
-            for f in d["findings"]:
-                if not isinstance(f, dict):
-                    continue
-                sev = str(f.get("severity") or "medium").lower()
-                f["severity"] = sev if sev in SEVERITY_ORDER else "medium"
-                findings.append(f)
-            findings.sort(key=lambda f: (SEVERITY_ORDER[f["severity"]], -float(f.get("confidence") or 0)))
-            d["findings"] = findings
-            d.setdefault("missing_context", [])
+        if not isinstance(d, dict):
+            return None  # A valid JSON array is not a review, even with one object.
+        if set(d) == {"findings", "verdict", "summary", "missing_context"} and isinstance(d["findings"], list):
+            if (d.get("verdict") not in ("approve", "needs-attention")
+                    or not isinstance(d.get("summary"), str) or not d["summary"].strip()
+                    or not isinstance(d.get("missing_context"), list)
+                    or not all(isinstance(x, str) and x.strip() for x in d["missing_context"])):
+                continue
+            if not all(_valid_finding(f) for f in d["findings"]):
+                continue  # Never discard a malformed row and report an empty review.
+            d["findings"].sort(key=lambda f: (SEVERITY_ORDER[f["severity"]], -f["confidence"]))
+            if d["findings"]:
+                d["verdict"] = "needs-attention"
             return d
     return None
+
+
+def _valid_finding(f):
+    if not isinstance(f, dict) or len(f) != 8:
+        return False
+    if not all(isinstance(f.get(k), str) and f[k].strip()
+               for k in ("file", "title", "body", "recommendation", "severity")):
+        return False
+    confidence = f.get("confidence")
+    if type(confidence) not in (float, int) or not 0 <= confidence <= 1:
+        return False
+    for k in ("line_start", "line_end"):
+        if k not in f or (f[k] is not None and (type(f[k]) is not int or f[k] < 1)):
+            return False
+    if f["line_end"] is not None and (f["line_start"] is None or f["line_start"] > f["line_end"]):
+        return False
+    f["severity"] = f["severity"].lower()
+    return f["severity"] in SEVERITY_ORDER
 
 
 def _loc(f):
@@ -1109,6 +1180,8 @@ def _loc(f):
 
 def render_review(r):
     head = f"## {footer(r)}"
+    if "raw" in r:
+        return f"{head} · {r['incomplete']}\n\n{r['error']}\n\n{r['raw']}"
     if not r["ok"]:
         why = r.get("incomplete") or T("调用失败", "call failed")
         return T(f"{head}：**没有完成**（{why}）\n\n{r['error']}\n\n这不代表没有问题，只是这一家没审完。",
@@ -1132,12 +1205,17 @@ def render_review(r):
 
 
 def _overlap(a, b):
-    if (a.get("file") or "").strip("./") != (b.get("file") or "").strip("./"):
+    # A similar location by itself is not evidence of independent agreement.
+    def title(f):
+        return " ".join(f.get("title", "").casefold().split())
+    if not title(a) or title(a) != title(b):
+        return False
+    if os.path.normpath(a["file"]) != os.path.normpath(b["file"]):
         return False
     a1, a2 = a.get("line_start"), a.get("line_end") or a.get("line_start")
     b1, b2 = b.get("line_start"), b.get("line_end") or b.get("line_start")
     if not (a1 and b1):
-        return True  # 同一个文件、有一方没给行号：算可能相同
+        return False  # 缺行号时按独立问题列出
     return a1 - 3 <= b2 and b1 - 3 <= a2
 
 
@@ -1156,7 +1234,7 @@ def render_comparison(results):
                         shared.append(T(f"- `{_loc(a)}`：{n1}「{t1}」≈ {n2}「{t2}」", f"- `{_loc(a)}`: {n1} \"{t1}\" ≈ {n2} \"{t2}\""))
                         used.add((r1["target"], a_i))
                         used.add((r2["target"], b_i))
-    lines.append(T("几家都提到的（同一文件、行号相近）：", "Raised by more than one (same file, nearby lines):"))
+    lines.append(T("几家都提到的候选问题（仅按同标题、同文件和相近行号提示，需核实）：", "Possible matches only (same title, file and nearby lines). Verify each one:"))
     lines += shared or [T("- （没有）", "- (none)")]
     for r in done:
         only = [f for i, f in enumerate(r["review"]["findings"]) if (r["target"], i) not in used]
@@ -1217,16 +1295,20 @@ def cmd_review(args):
             for t in plug:
                 not_sent[t] = dict(_result(t, False, error=why, incomplete=T("改动太长，没发给它", "diff too long; not sent")),
                                    seconds=0, est_tokens=0)
-        got = {r["target"]: r for r in run_many(callees, prompt, opts_for)}
+        cached = delivery.replay_cache(args, targets, info["root"], prompt.replace(str(patch_file), "<patch>"),
+                                       allow, unsafe=bool(not_sent or info["untracked_note"] or info["redacted"]), patch=info["patch"])
+        callees = [t for t in callees if t not in cached]
+        got = dict(cached)
+        got.update((r["target"], r) for r in run_many(callees, prompt, opts_for, review=True, expected=targets))
         results = [got.get(t) or not_sent[t] for t in targets]
     for r in results:
-        r["review"] = parse_review(r["answer"]) if r["ok"] else None
-        if r["target"] not in not_sent:  # 没发出去的不记调用
+        if r["target"] in callees:  # 未发出或复用的答复不重复记账
             log_call("review", host, r, info["root"], len(prompt), opts_for(r["target"]))
+    summary = delivery.record(JOBS, targets, results, review=True, final=True, args=args)
     if args.json:
-        print(json.dumps({"scope": info["desc"], "root": info["root"], "reviewers": [
+        print(json.dumps({"outcome": summary, "scope": info["desc"], "root": info["root"], "reviewers": [
             {k: r.get(k) for k in ("target", "model", "seconds", "est_tokens", "tokens", "ok", "incomplete", "error", "review")}
-            | ({"raw": r["answer"]} if r["ok"] and not r.get("review") else {}) for r in results]},
+            | ({"raw": r["raw"]} if "raw" in r else {}) for r in results]},
             ensure_ascii=False, indent=1))
     else:
         print(T(f"# 代码审查：{info['desc']}\n", f"# Code review: {info['desc']}\n"))
@@ -1237,8 +1319,7 @@ def cmd_review(args):
         print(T("\n（这是第二意见：数值自己重算、代码跑测试、事实回原文核对；先问用户要改哪几条，再动手。）",
                 "\n(This is a second opinion: recompute numbers, run the tests, check facts against the source, and ask "
                 "the user which findings to fix before changing anything.)"))
-    if not any(r["ok"] for r in results):
-        sys.exit(1)
+    finish_delivery(args, summary)
 
 
 # ---------------------------------------------------------------- 后台任务
@@ -1247,7 +1328,7 @@ def start_job(kind, targets, cwd, prompt_text):
     """放到后台：工作进程用同样的参数再跑一遍这条命令。它在你敲命令的目录里跑（相对路径的 --cwd、--file、
     --context、--out 和前台一样解析），环境变量 CROSS_AI_JOB 让它在前台跑完，不会再开新的后台任务
     （--background 写成 --backg 这类缩写也一样）。"""
-    JOBS.mkdir(parents=True, exist_ok=True)
+    JOBS.mkdir(mode=0o700, parents=True, exist_ok=True)
     jid = datetime.now().strftime("%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
     argv = [a for a in sys.argv[1:] if a != "--background"]
     shell_cwd = os.getcwd()
@@ -1256,8 +1337,9 @@ def start_job(kind, targets, cwd, prompt_text):
         stdin_file = JOBS / f"{jid}.in"
         stdin_file.write_text(prompt_text, encoding="utf-8")
     spec = {"id": jid, "kind": kind, "targets": targets, "cwd": cwd, "shell_cwd": shell_cwd, "argv": argv,
-            "stdin": str(stdin_file) if stdin_file else None, "status": "running", "created": now_iso()}
-    (JOBS / f"{jid}.json").write_text(json.dumps(spec, ensure_ascii=False, indent=1), encoding="utf-8")
+            "stdin": str(stdin_file) if stdin_file else None, "status": "running", "created": now_iso(),
+            "outcome": delivery.outcome(targets, [], status="running")}
+    xc.write_json(JOBS / f"{jid}.json", spec)
     # 和当前终端脱开、自成一组（macOS / Linux：新会话；Windows：新进程组、不弹窗口），取消时整组停掉
     subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_job", jid], cwd=shell_cwd,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -1270,10 +1352,12 @@ def start_job(kind, targets, cwd, prompt_text):
 
 
 def _job_worker(jid):
+    if not re.fullmatch(r"[a-f0-9-]+", jid):
+        die(T("任务编号无效。", "Invalid job ID."))
     spec_path = JOBS / f"{jid}.json"
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     spec.update(pid=os.getpid(), pgid=xc.process_group())  # Windows 没有进程组号：None，取消时按 pid 停整棵树
-    spec_path.write_text(json.dumps(spec, ensure_ascii=False, indent=1), encoding="utf-8")
+    xc.write_json(spec_path, spec)
     with contextlib.ExitStack() as stack:
         stdin = stack.enter_context(open(spec["stdin"], encoding="utf-8")) if spec.get("stdin") else subprocess.DEVNULL
         out = stack.enter_context(open(JOBS / f"{jid}.out", "w", encoding="utf-8"))
@@ -1285,18 +1369,35 @@ def _job_worker(jid):
                            stdin=stdin, stdout=out, stderr=err, env=dict(os.environ, **{xc.JOB_ENV: jid}))
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     if spec.get("status") == "running":
-        spec.update(status="done" if p.returncode == 0 else "failed", exit=p.returncode, finished=now_iso())
-        spec_path.write_text(json.dumps(spec, ensure_ascii=False, indent=1), encoding="utf-8")
+        progress_file = JOBS / f"{jid}.progress"
+        receipt = xc.read_json(progress_file)
+        summary = receipt.get("outcome")
+        if summary is None:
+            summary = delivery.outcome(spec["targets"], [], status="done" if p.returncode == 0 else "failed")
+        if summary["status"] == "running" or (p.returncode and summary["status"] == "done"):
+            summary.update(status="failed", verdict="incomplete")
+        spec.update(status=summary["status"], exit=p.returncode, finished=now_iso(),
+                    outcome=summary, progress=receipt.get("progress", []))
+        if receipt.get("replay"):
+            spec["replay"] = receipt["replay"]
+        xc.write_json(spec_path, spec)
+        if not receipt.get("early"):
+            progress_file.unlink(missing_ok=True)
 
 
 def find_job(prefix):
+    if not re.fullmatch(r"[a-f0-9-]+", prefix):
+        die(T("任务编号无效。", "Invalid job ID."))
     hits = sorted(JOBS.glob(f"{prefix}*.json")) if JOBS.is_dir() else []
     if not hits:
         die(T(f"没有 {prefix} 这个后台任务。用 cross-ai jobs 看列表。", f"No background job {prefix}. List them with cross-ai jobs."))
     if len(hits) > 1:
         die(T(f"{prefix} 对应了 {len(hits)} 个任务，写长一点：", f"{prefix} matches {len(hits)} jobs; use a longer prefix: ")
             + _sep().join(h.stem for h in hits[:5]))
-    return json.loads(hits[0].read_text(encoding="utf-8"))
+    found = xc.read_json(hits[0])
+    if not isinstance(found, dict) or found.get("id") != hits[0].stem:
+        die(T("无法读取任务记录。", "Could not read the job record."))
+    return found
 
 
 def _alive(spec):
@@ -1309,59 +1410,167 @@ def _alive(spec):
     return xc.pid_alive(spec["pid"])  # 不用 os.kill(pid, 0)：Windows 上它会直接把进程结束掉
 
 
+def _job_state(spec):
+    if spec["status"] == "running" and not _alive(spec):
+        return "interrupted"
+    return spec["status"]
+
+
 def _status_line(spec):
-    st = spec["status"]
-    if st == "running" and spec.get("pid") and not _alive(spec):
-        st = T("已中断", "interrupted")
+    state = _job_state(spec)
+    st = T("已中断", "interrupted") if state == "interrupted" else state
     who = _sep().join(NAMES.get(t, t) for t in spec["targets"])
-    return f"{spec['id']}  {st:<8} {spec['kind']:<6} → {who}  {spec['created'][5:16].replace('T', ' ')} UTC"
+    line = f"{spec['id']}  {st:<8} {spec['kind']:<6} → {who}  {spec['created'][5:16].replace('T', ' ')} UTC"
+    summary = delivery.job_info(JOBS, spec, state)["outcome"]
+    if summary.get("delivered") is not None:
+        line += f"  {summary['delivered']}/{summary['expected']} · {summary['verdict']}"
+    return line
 
 
 def prune_jobs():
-    specs = sorted(JOBS.glob("*.json"))
-    for old in specs[:-KEEP_JOBS]:
-        for ext in (".json", ".out", ".err", ".in"):
-            old.with_suffix(ext).unlink(missing_ok=True)
+    # Keep the most recent completed records. An interrupted worker may still
+    # have recoverable evidence, so never infer disposability from age alone.
+    finished = []
+    for path in JOBS.glob("*.json"):
+        spec = xc.read_json(path)
+        if isinstance(spec, dict) and spec.get("status") in ("done", "failed", "cancelled", "partial"):
+            finished.append((str(spec.get("finished") or spec.get("created") or ""), path))
+    for stamp, old in sorted(finished)[:-KEEP_JOBS]:
+        lock = old.with_suffix(".retry-lock")
+        with xc.locked(lock) as acquired:
+            if not acquired:
+                continue
+            # A retry may have completed while we were listing older jobs.
+            latest = xc.read_json(old)
+            if not isinstance(latest, dict) or latest.get("status") not in ("done", "failed", "cancelled", "partial"):
+                continue
+            if str(latest.get("finished") or latest.get("created") or "") != stamp:
+                continue
+            for ext in (".json", ".out", ".err", ".in", ".progress"):
+                old.with_suffix(ext).unlink(missing_ok=True)
+        lock.unlink(missing_ok=True)
 
 
 def cmd_jobs(args):
-    specs = sorted(JOBS.glob("*.json"))[-10:] if JOBS.is_dir() else []
-    if not specs:
+    records = []
+    for path in JOBS.glob("*.json"):
+        spec = xc.read_json(path)
+        if (isinstance(spec, dict) and spec.get("id") == path.stem
+                and all(k in spec for k in ("targets", "created", "kind", "status"))):
+            records.append(spec)
+    if not records:
         print(T("还没有后台任务。", "No background jobs yet."))
-    for s in reversed(specs):
-        print(_status_line(json.loads(s.read_text(encoding="utf-8"))))
+        return
+    for spec in sorted(records, key=lambda r: r["created"], reverse=True)[:10]:
+        print(_status_line(spec))
 
 
 def cmd_status(args):
     spec = find_job(args.id)
-    deadline = time.time() + (args.wait or 0)
-    while spec["status"] == "running" and _alive(spec) and time.time() < deadline:
-        time.sleep(2)
+    deadline = time.monotonic() + (args.wait or 0)
+    while _job_state(spec) == "running" and time.monotonic() < deadline:
+        time.sleep(max(0, min(0.25, deadline - time.monotonic())))
         spec = find_job(spec["id"])
+    if args.json:
+        print(json.dumps(delivery.job_info(JOBS, spec, _job_state(spec)), ensure_ascii=False))
+        return
     print(_status_line(spec))
     err = JOBS / f"{spec['id']}.err"
     if err.exists():
-        lines = [l for l in err.read_text(encoding="utf-8").splitlines() if l.strip()][-4:]
+        lines = [l for l in err.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()][-4:]
         if lines:
             print("\n".join("  " + l for l in lines))
 
 
 def cmd_result(args):
     spec = find_job(args.id)
-    if spec["status"] == "running" and _alive(spec):
+    state = _job_state(spec)
+    if args.json:
+        print(json.dumps(delivery.job_info(JOBS, spec, state, with_output=True), ensure_ascii=False))
+        if state == "running":
+            sys.exit(3)
+    elif state == "running":
         die(T(f"{spec['id']} 还在跑。等一会儿，或者 cross-ai status {spec['id']} --wait 240。",
               f"{spec['id']} is still running. Wait a bit, or run cross-ai status {spec['id']} --wait 240."), 3)
-    out, err = JOBS / f"{spec['id']}.out", JOBS / f"{spec['id']}.err"
-    if out.exists():
-        print(out.read_text(encoding="utf-8"), end="")
-    if err.exists() and err.read_text(encoding="utf-8").strip():
-        print(err.read_text(encoding="utf-8").rstrip(), file=sys.stderr)
-    if spec["status"] not in ("done",):
+    else:
+        out, err = JOBS / f"{spec['id']}.out", JOBS / f"{spec['id']}.err"
+        if out.exists():
+            print(out.read_text(encoding="utf-8", errors="replace"), end="")
+        if err.exists() and err.read_text(encoding="utf-8", errors="replace").strip():
+            print(err.read_text(encoding="utf-8", errors="replace").rstrip(), file=sys.stderr)
+    if state == "partial" and not args.require_all and spec.get("exit") == 0:
+        return
+    if state != "done":
         sys.exit(1)
+
+
+def cmd_retry(args):
+    """Rebuild the original inputs, never execute a shell or replay a writer."""
+    guard_depth()
+    jid = find_job(args.id)["id"]
+    with xc.locked(JOBS / f"{jid}.retry-lock") as acquired:
+        if not acquired:
+            die(T("正在补跑这个任务。", "This job is already being retried."))
+        spec = find_job(jid)
+        argv = spec.get("argv")
+        if (spec["status"] != "partial" or not spec.get("replay") or not isinstance(argv, list)
+                or not argv or argv[0] not in ("ask", "review") or argv[0] != spec.get("kind")):
+            die(T("只能补跑有可复用答复的只读 partial 任务。", "Only replayable, read-only partial jobs can be retried."))
+        original = args.parser.parse_args(argv)
+        if any(getattr(original, k, None) for k in ("write", "resume", "out", "allow_cmd")):
+            die(T("不能重放带写入、追问或额外命令授权的任务。", "Cannot replay writes, follow-ups or extra commands."))
+        if detect_host() in spec["replay"]["missing"]:
+            die(T("不要调用自己。请在原客户端补跑。", "Do not call yourself. Retry in the original client."))
+        original.background = False
+        original._retry = spec["replay"]
+        original.require_all = args.require_all or original.require_all
+        if args.json:
+            original.ask_json = original.json = True
+        shell = spec.get("shell_cwd") or spec["cwd"]
+        if not Path(shell).is_dir():
+            die(T("原工作目录已不存在。", "Original working directory no longer exists."))
+        prompt = None
+        if getattr(original, "prompt", None) == "-":
+            source = JOBS / f"{jid}.in"
+            if not source.is_file():
+                die(T("找不到原来的输入。", "Original stdin is unavailable."))
+            prompt = source.read_text(encoding="utf-8")
+        missing = _sep().join(spec["replay"]["missing"])
+        note(T(f"只补跑缺少的结果（{missing}），会消耗对应额度。", f"Retrying only missing peers ({missing}). This uses their quota."))
+        import io
+        out, err = io.StringIO(), io.StringIO()
+        old_cwd, code = os.getcwd(), 0
+        try:
+            os.chdir(shell)
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                if original.cmd == "ask":
+                    cmd_ask(original, prompt_text=prompt)
+                else:
+                    cmd_review(original)
+        except SystemExit as exc:
+            code = exc.code
+        finally:
+            os.chdir(old_cwd)
+            print(out.getvalue(), end="")
+            print(err.getvalue(), end="", file=sys.stderr)
+        receipt = getattr(original, "_receipt", None)
+        if receipt:  # Failed preflight leaves the previous partial job intact.
+            spec.pop("replay", None)
+            spec.update(receipt, status=receipt["outcome"]["status"], exit=code,
+                        retries=spec.get("retries", 0) + 1, finished=now_iso())
+            delivery.atomic_text(JOBS / f"{jid}.out", out.getvalue())
+            delivery.atomic_text(JOBS / f"{jid}.err", err.getvalue())
+            xc.write_json(JOBS / f"{jid}.json", spec)
+        if code:
+            sys.exit(code)
 
 
 def cmd_cancel(args):
     spec = find_job(args.id)
+    deadline = time.monotonic() + 2
+    while spec["status"] == "running" and not spec.get("pid") and time.monotonic() < deadline:
+        time.sleep(0.05)
+        spec = find_job(spec["id"])
     if spec["status"] != "running" or not _alive(spec):
         print(T(f"{spec['id']} 已经不在跑了（{spec['status']}）。", f"{spec['id']} is not running ({spec['status']})."))
         return
@@ -1370,7 +1579,7 @@ def cmd_cancel(args):
     except (KeyError, OSError) as e:
         die(T(f"停不下来：{e}", f"Could not stop it: {e}"))
     spec.update(status="cancelled", finished=now_iso())
-    (JOBS / f"{spec['id']}.json").write_text(json.dumps(spec, ensure_ascii=False, indent=1), encoding="utf-8")
+    xc.write_json(JOBS / f"{spec['id']}.json", spec)
     print(T(f"已取消 {spec['id']}。", f"Cancelled {spec['id']}."))
 
 
@@ -1488,6 +1697,9 @@ def load_extensions(sub, names=None):
 
 
 def main():
+    if sys.argv[1:2] == ["team"]:
+        from xai_team import main as team_main
+        sys.exit(team_main(sys.argv[2:]))
     if sys.argv[1:2] == ["sync"]:
         engine = HERE.parents[2] / "sync" / "ai_sync.py"
         if not engine.is_file():
@@ -1504,6 +1716,8 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def common(p, write=True):
+        p.add_argument("--require-all", action="store_true", help=T(
+            "任何一家未交回有效结果时返回非零退出码", "Exit nonzero if any requested result is missing or invalid"))
         p.add_argument("--to", required=True, help=T("交给谁：codex、claude、agy；逗号分隔可以同时问几家",
                                                      "Target: codex, claude or agy; comma-separate to ask several at once")
                        + plugin_help())
@@ -1539,6 +1753,8 @@ def main():
 
     a = sub.add_parser("ask", help=T("把问题或任务交给另一家（或几家）", "Hand a question or task to another app (or several)"))
     common(a)
+    a.add_argument("--json", action="store_true", dest="ask_json",
+                   help=T("以 JSON 输出每家回答和交付状态", "Print replies and delivery status as JSON"))
     a.add_argument("--file", action="append", help=T("把这个文件的原文给对方（可重复）", "Paste this file's content (repeatable)"))
     a.add_argument("--context", action="append", help=T("交接说明文件（可重复）", "Handoff notes file (repeatable)"))
     a.add_argument("--write", action="store_true",
@@ -1568,15 +1784,24 @@ def main():
     s = sub.add_parser("status", help=T("看后台任务进度", "Show a background job's progress"))
     s.add_argument("id")
     s.add_argument("--wait", type=int, help=T("最多等这么多秒，跑完就返回", "Wait up to this many seconds for it to finish"))
+    s.add_argument("--json", action="store_true", help=T("输出任务进度 JSON", "Show progress as JSON"))
     s.set_defaults(func=cmd_status)
     s = sub.add_parser("result", help=T("拿后台任务的结果", "Print a background job's result"))
     s.add_argument("id")
+    s.add_argument("--json", action="store_true", help=T("输出任务结果 JSON", "Show job results as JSON"))
+    s.add_argument("--require-all", action="store_true", help=T("部分交付时返回非零退出码", "Exit nonzero on partial delivery"))
     s.set_defaults(func=cmd_result)
     s = sub.add_parser("cancel", help=T("取消后台任务", "Cancel a background job"))
     s.add_argument("id")
     s.set_defaults(func=cmd_cancel)
+    s = sub.add_parser("retry", help=T("只补跑只读后台任务中缺少的答复", "Retry only missing replies in a read-only partial job"))
+    s.add_argument("id")
+    s.add_argument("--json", action="store_true", help=T("以 JSON 输出合并结果", "Return combined results as JSON"))
+    s.add_argument("--require-all", action="store_true", help=T("部分交付时返回非零退出码", "Exit nonzero on partial delivery"))
+    s.set_defaults(func=cmd_retry, parser=ap)
 
     sub.add_parser("check", help=T("看三家命令行装了没、登录了没", "Check whether the three CLIs are installed and logged in")).set_defaults(func=cmd_check)
+    sub.add_parser("team", help=T("多智能体分工、验收和交接", "Team planning, delivery and handoff"))
     sub.add_parser("sync", help=T("对话和记忆同步", "Sync conversations and memories"))
     load_extensions(sub)
     args = ap.parse_args()

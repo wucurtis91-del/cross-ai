@@ -2,6 +2,9 @@
 
 ## 未发布 / Unreleased
 
+- 增加可选的 `team` 分工、消息、接管、预算、圆桌讨论、独立工作树、验收和远端检查。普通调用可报告部分交付并重试缺失回复。MCP 支持只读团队查询。
+- Add opt-in teams with handoffs, messaging, budgets, councils, isolated worktrees, verification and remote checks. Report partial delivery and retry missing read-only replies. Expose read-only team queries through MCP.
+
 - 新增可选的单向记忆镜像 (one-way memory mirror)。`cross-ai sync memory --dry-run` 可预演按应用和 Claude 项目选出的完整笔记，增量同步会跳过疑似密钥并保留手改副本。
 - Add an opt-in one-way memory mirror. Preview full notes by app and Claude project with `cross-ai sync memory --dry-run`. Incremental sync skips suspected secrets and preserves hand-edited copies.
 

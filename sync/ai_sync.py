@@ -850,7 +850,74 @@ def _input_hash(text):
     return hashlib.sha1(str(text).encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
 
-def peer_updates(host, key, last_input=None):
+def _workspace_path(raw):
+    # Claude/Codex use paths. Antigravity may store file URIs or a JSON array.
+    if isinstance(raw, list):
+        raw = next((x for x in raw if isinstance(x, str) and x), "")
+    if isinstance(raw, str) and raw:
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            value = xt.workspace_path(raw)
+            if value and "\0" not in value and os.path.isabs(value):
+                return Path(os.path.normpath(value))
+    return None
+
+
+def _project_first(items, cwd):
+    """Stable sort by workspace before applying the per-turn injection limit.
+
+    Only look for .git along the current directory's ancestors. Do not stat
+    arbitrary paths embedded in other apps' transcripts or invoke git in a hook.
+    """
+    current = _workspace_path(cwd)
+    if current is None:
+        return
+    root = next((p for p in (current, *current.parents) if (p / ".git").exists()), current)
+
+    def rank(item):
+        other = _workspace_path(item[2].get("cwd"))
+        if other == current:
+            return 0
+        if other and (other == root or (root != HOME and root.parent != root and root in other.parents)):
+            return 1
+        return 2
+
+    items.sort(key=rank)
+
+
+def _team_receipt(cwd, previous):
+    """A project-scoped ID and counters only. No agent output, no CLI, no scans."""
+    current = _workspace_path(cwd)
+    if current is None:
+        return "", ""
+    current = current.resolve()
+    project = next((p for p in (current, *current.parents) if (p / ".git").exists()), current)
+    if project in (HOME, Path(project.anchor)):
+        return "", ""
+    roots = [BASE]
+    # An installed sync wrapper can use its own data home while the CLI retains its default.
+    if BASE != HOME / ".cross-ai":
+        roots.append(HOME / ".cross-ai")
+    for base in roots:
+        for candidate in dict.fromkeys((current, project)):
+            digest = hashlib.sha256(os.fsencode(str(candidate))).hexdigest()
+            data = read_json(base / "teams" / "projects" / (digest + ".json"))
+            if not isinstance(data, dict) or not re.fullmatch(r"t-[0-9a-f]{14}", str(data.get("id", ""))):
+                continue
+            if data.get("status") not in ("planned", "ready", "running", "blocked", "failed", "partial", "paused"):
+                continue
+            if any(type(data.get(k)) is not int for k in ("completed", "total", "unread")):
+                continue
+            stamp = _input_hash(json.dumps(data, sort_keys=True))
+            if previous == stamp:
+                return stamp, ""
+            text = (T("当前项目的团队任务（仅作背景）", "Team in this project (context only)") +
+                    f" · {data['status']} · {data['completed']}/{data['total']} · " +
+                    T("未读 ", "unread ") + str(data["unread"]) + f" · cross-ai team handoff {data['id']}")
+            return stamp, text
+    return "", ""
+
+
+def peer_updates(host, key, last_input=None, cwd=None):
     """返回要附上的背景文字；没有新动态返回空字符串，同一轮里重复触发（或拿不到水位锁）返回 None。
 
     水位（sync/hook_watermarks.json，每段对话一条）：base 是第一次触发时往前 30 分钟，done 记着已经附过的
@@ -888,7 +955,10 @@ def peer_updates(host, key, last_input=None):
         items = [(k, sid, v) for k, sid, v in entries(state, PEERS[host], with_ids=True)
                  if new(f"{k}:{sid}", float(v.get("mtime") or 0))]
         mems = [m for m in recent_memories(PEERS[host], base) if new("m:" + str(m["path"]), m["mtime"])]
-        for k, sid, v in items:  # 超出条数没附的也算附过了（RECENT.md 里有）
+        _project_first(items, cwd)
+        items = items[:INJECT_MAX]
+        mems = mems[:HOOK_MEMORIES]
+        for k, sid, v in items:  # 只确认本轮实际附上的条目，其他条目下一轮仍可选
             done[f"{k}:{sid}"] = float(v.get("mtime") or 0)
         for m in mems:
             done["m:" + str(m["path"])] = m["mtime"]
@@ -897,16 +967,19 @@ def peer_updates(host, key, last_input=None):
             base = max(base, float(keep[300][1] or 0))
             done = dict(keep[:300])
         wms[key] = {"ts": now, "base": base, "done": done, "shared_index_sent": has_index, **({"input": h, "seen": now} if h else {})}
+        team_note = ""
+        with contextlib.suppress(OSError, ValueError, TypeError, RuntimeError):
+            wms[key]["team"], team_note = _team_receipt(cwd, prev.get("team"))
         cutoff = now - 30 * 86400
         write_json(HOOK_WM, {k: v for k, v in wms.items() if isinstance(v, dict) and float(v.get("ts") or 0) > cutoff})
-    items = [(k, v) for k, _, v in items][:INJECT_MAX]
-    mems = mems[:HOOK_MEMORIES]
+    items = [(k, v) for k, _, v in items]
     guide = ""
     if show_index:
         location = xcards._tilde(index.as_posix())
         guide = T(f"共享记忆索引：{location}。接手项目或核对长期约定时，查相关的全局规则和项目规则；收尾前核对两处。",
                   f"Shared memory index: {location}. For project work and standing preferences, look up both "
                   "global and project-specific rules. Check both before finishing.")
+    guide = "\n".join(filter(None, (guide, team_note)))
     if not items and not mems:
         return guide
     names = " / ".join(PEERS[host])
@@ -1008,9 +1081,9 @@ def maybe_refresh_quota(last, now=None):
     return now
 
 
-def hook_message(host, key, last_input=None):
+def hook_message(host, key, last_input=None, cwd=None):
     """钩子要附上的全部文字：另外两家的新动态 + 读不出记录的提醒 + 额度快用完的提醒。"""
-    msg = peer_updates(host, key, last_input)
+    msg = peer_updates(host, key, last_input, cwd)
     if msg is None:
         return ""
     parts = [msg]
@@ -1065,6 +1138,7 @@ def hook_context(host, event, payload=None, sync=True):
     if os.environ.get(xc.DEPTH_ENV, "0") not in ("", "0"):  # 被 cross-ai 调起的子进程：不注入，也不同步
         return None
     payload = payload if isinstance(payload, dict) else {}
+    cwd = payload.get("cwd") or payload.get("workspacePath") or payload.get("workspaceUris")
     if sync:
         with contextlib.suppress(Exception):
             hook_sync()
@@ -1074,11 +1148,11 @@ def hook_context(host, event, payload=None, sync=True):
             with contextlib.suppress(Exception):
                 end_of_turn(key)
             return None
-        msg = hook_message(host, key, str(payload.get("lastUserInput") or "") or None)
+        msg = hook_message(host, key, str(payload.get("lastUserInput") or "") or None, cwd=cwd)
     elif event == "stop":
         return None
     else:
-        msg = hook_message(host, f"{host}:{payload.get('session_id') or payload.get('sessionId') or 'default'}")
+        msg = hook_message(host, f"{host}:{payload.get('session_id') or payload.get('sessionId') or 'default'}", cwd=cwd)
     return msg or None
 
 

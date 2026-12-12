@@ -1,0 +1,63 @@
+# Working with cross-ai teams
+
+Use `cross-ai ask` for a single request. Use `team` when work needs owners, multiple candidates or a handoff. Examples use Codex as coordinator. Set `--from` to your actual client and choose other clients as peers.
+
+## Start with a preview
+
+```sh
+cross-ai team plan --from codex --to claude,agy 'Check error handling and identify missing tests'
+cross-ai team create --from codex --to claude,agy --max-calls 2 'Check error handling and identify missing tests'
+```
+
+Both commands are offline. Only `create` saves the plan. Replace `ID` below with the ID from **create**. Check scope, materials and quota before starting. Calls use the accounts of the selected peers.
+
+```sh
+cross-ai team run ID --background
+cross-ai team status ID --brief
+cross-ai team handoff ID
+cross-ai team inbox ID
+```
+
+Find runs with `team list --cwd .`. Inspect attempts, usage, checks and artifacts with `team status ID --json`. A `done` run can still have a `needs-attention` verdict. A `verified` verdict covers the checks you supplied. Inspect the reason for `partial` or `blocked`. For one-off calls, `ask` and `review` support `--json --require-all` and `cross-ai retry ID` can recover missing read-only replies if inputs match.
+
+## Modes and limits
+
+| Option | Behavior |
+|---|---|
+| `--mode auto` or `split` | Read-only split by phrases or role. Use a task file for dependencies. |
+| `--mode review` | Independent reviews with separate results. |
+| `--mode council` | Two distinct peers propose and rank separately. The first peer synthesizes disagreements. Five calls in total. Author masking is best effort. |
+| `--mode build` | Separate writers, integration and verification. Add `--reviewer agy` for a review of the candidate. |
+| `--mode race` | Verify candidates separately. Choose with `team select ID task1 --reason 'Fewer changes with the same coverage'` and resume. |
+
+Defaults are `--parallel 2 --timeout 900 --seconds 3600` for concurrency, per-call seconds and cumulative run seconds. The hard dispatch cap `--max-calls` defaults to the number of model tasks. Allow extra calls when enabling `--retries 1` for transient read-only failures or `--fix-rounds 1` for an attributable check or review failure. Both default to zero. `--max-tokens` gates new calls using estimates and reported usage. Actual usage can exceed estimates. `--min-quota 20` requires a sufficient quota snapshot no older than 15 minutes. Refresh with `cross-ai quota --refresh`.
+
+## Handoffs and decisions
+
+- `team send ID --to task1 'More context'` leaves a message for the next dispatch or inbox check. It cannot interrupt a response already in progress.
+- `team ask ID --sender task1 'Keep the old API?'` pauses for a decision. Use `team reply ID MESSAGE 'Keep it'` to answer. `team ack ID MESSAGE` only marks it read. If a new call needs additional budget, confirm it before `team resume ID --add-calls 1`.
+- `team resume ID --retry task2 --to claude --add-calls 1` explicitly retries a task and invalidates dependent checks. `team assign ID task1 --to agy` reassigns unstarted work. Reassign unfinished work owned by the incoming coordinator before `team takeover ID --from claude`.
+- `team cancel ID` requests cancellation. Save artifacts before `team cleanup ID` removes eligible clean worktrees after completion or cancellation. Local runs and messages default to `~/.cross-ai/teams/`. MCP tools `team_status` and `team_inbox` take `id` and never acknowledge messages.
+
+## Parallel edits
+
+Start at the root of a clean Git repository with a commit. Save the following file outside the repository as `../plan.json`. Use `needs` for dependencies and `kind` set to `gate` for a human decision via `team resolve ID TASK 'Decision'`. Dependencies provide textual context. Writers start from the same base and their files meet at integration.
+
+```json
+{
+  "goal": "Return an empty list for empty input and keep existing behavior",
+  "tasks": [
+    {"id":"parser","owner":"claude","kind":"write","prompt":"Handle empty input","paths":["src/**"]},
+    {"id":"tests","owner":"agy","kind":"write","prompt":"Cover empty and existing inputs","paths":["tests/**"]}
+  ]
+}
+```
+
+```sh
+cross-ai team create --from codex --file ../plan.json --max-calls 4 --fix-rounds 1
+cross-ai team run ID --write --check 'python3 -m unittest discover -s tests'
+```
+
+Only run with authorization and trusted projects and checks. Supply `--write` and `--check` again when resuming edits. Repeat `--check` for multiple commands. Checks run without shell expansion. Non-Git output directories start empty. Git worktrees separate files and share credentials, networking, databases, ports and Git refs. Path restrictions apply at collection. They cannot prevent external effects while a command runs. Conflicts stop integration. The scheduler never pushes or merges into the original project.
+
+For the same verified commit already on GitHub, run `team ci ID --revision FULL_SHA --wait 120`. Add `--task parser` to route a confirmed failure when there are multiple possible authors. Review the failure before resuming edits and checks. Recheck each new revision.

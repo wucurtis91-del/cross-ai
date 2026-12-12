@@ -44,6 +44,10 @@ TOOLS = {t["name"]: t for t in (
     tool("review", "Review Git changes with another app in read-only mode. Use at most one of base and commit.", {
         "to": TARGET, "cwd": DIRECTORY, "base": TEXT, "commit": TEXT, "focus": TEXT, "adversarial": {"type": "boolean"},
     }, ("to",)),
+    tool("team_status", "Read one team summary without transcripts or worker replies.",
+         {"id": TEXT}, ("id",)),
+    tool("team_inbox", "Read outstanding messages for the coordinator without marking them read.",
+         {"id": TEXT}, ("id",)),
     tool("quota", "Read the three apps' available quota windows.", {}),
     tool("check", "Check local CLI versions and sign-in status.", {}),
 )}
@@ -96,7 +100,15 @@ def run_tool(name, values, host):
     import cross_ai
     import xai_quota
 
-    if name == "quota":
+    if name in ("team_status", "team_inbox"):
+        from xai_team import store
+        if os.environ.get(xc.DEPTH_ENV, "0") not in ("", "0"):
+            raise ValueError("Worker cannot inspect the coordinator mailbox")
+        state = store.observe(values["id"])
+        payload = (store.brief(state) if name == "team_status" else
+                   {"messages": [m for m in state["messages"] if m["to"] == "lead" and not m["read"]][-50:]})
+        print(json.dumps(payload))
+    elif name == "quota":
         print(json.dumps(xai_quota.refresh()))
     elif name == "check":
         cross_ai.cmd_check(Namespace())
@@ -143,7 +155,7 @@ async def execute(name, args, host):
     if proc.returncode:
         details = err.decode("utf-8", "replace").strip()
         return tool_result(xc.scrub(output or details or f"{name} exited with status {proc.returncode}")[0], failed=True)
-    if name in ("quota", "review"):
+    if name in ("quota", "review", "team_status", "team_inbox"):
         structured = redact_fields(json.loads(output))
         return tool_result(json.dumps(structured, ensure_ascii=False, indent=2), structured=structured)
     return tool_result(xc.scrub(output)[0])

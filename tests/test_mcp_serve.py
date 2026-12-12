@@ -69,6 +69,22 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(p.wait(), 0, p.stderr.read())
         return replies
 
+    def test_team_tools_only_inspect_one_run_without_acks_or_execution(self):
+        def cli(*args):
+            return json.loads(subprocess.check_output([sys.executable, str(SCRIPT), "team", *args, "--json"],
+                                                       cwd=self.home, env=self.env))
+        run = cli("create", "--from", "codex", "question")["id"]
+        cli("send", run, "--sender", "task1", "hello")
+        r = self.exchange(call(2, "team_status", id=run), call(3, "team_inbox", id=run),
+                          call(4, "team_status", id=run, write=True), call(5, "team_inbox", id="../.."))
+        self.assertEqual(r[2]["result"]["structuredContent"]["unread"], 1)
+        self.assertNotIn("hello", str(r[2]))
+        self.assertEqual(r[3]["result"]["structuredContent"]["messages"][0]["body"], "hello")
+        self.assertTrue(r[4]["result"]["isError"])
+        self.assertTrue(r[5]["result"]["isError"])
+        self.assertEqual(len(cli("inbox", run)["messages"]), 1)
+        self.assertFalse((self.home / "log").exists())
+
     def test_handshake_catalog_and_ping(self):
         replies = self.exchange(request("list", "tools/list"), request(3, "ping"))
         self.assertEqual(set(replies), {1, "list", 3})
@@ -77,7 +93,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(init["serverInfo"]["name"], "cross-ai")
         self.assertIn("tools", init["capabilities"])
         schemas = {t["name"]: t["inputSchema"] for t in replies["list"]["result"]["tools"]}
-        self.assertEqual(set(schemas), {"ask", "review", "quota", "check"})
+        self.assertEqual(set(schemas), {"ask", "review", "quota", "check", "team_status", "team_inbox"})
         self.assertNotIn("write", schemas["ask"]["properties"])
         self.assertFalse(schemas["ask"]["additionalProperties"])
         self.assertEqual(replies[3]["result"], {})

@@ -7,6 +7,8 @@
 让 **Claude Code、Codex、Antigravity** 三家互相调用、互相交接，并且知道你刚在另外两家聊了什么。
 只用各家**官方命令行**和你自己的登录：不转发登录令牌，不搭代理，不轮换账号。
 
+用 `cross-ai team plan` 离线预览分工。需要多方互评、并行开发或跨会话接手时，参阅[团队协作指南](skills/cross-ai/references/team.md)和[独立工作区与验收](docs/team-workspaces.md)。
+
 ![cross-ai 演示：在 Codex 里改到一半，切到 Claude Code 发第一句话时，钩子自动附上 Codex 那边的交接卡和额度提醒；再看三家剩余额度，把对话整段转到 Codex](docs/demo/demo.zh.gif)
 
 <sub>动图里的终端输出是 cross-ai 真实运行出来的（[docs/demo/make_demo.py](docs/demo/make_demo.py) 用测试替身在临时目录里跑）；对话内容和额度数字是编的。</sub>

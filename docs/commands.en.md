@@ -1,5 +1,7 @@
 # Commands
 
+Try `cross-ai team plan` for an offline preview. See the [team guide](../skills/cross-ai/references/team.en.md) and [workspace and verification guide](team-workspaces.en.md) for assignments, councils and parallel development.
+
 [← README](../README.en.md) · [中文](commands.md)
 
 In any of the three apps, just say "have Codex and Antigravity review this", "ask Gemini what it thinks", "continue this in Codex", and the assistant follows the skill. You can also use it yourself in a terminal. Every command has `--help`.
@@ -24,6 +26,8 @@ cross-ai ask --to agy --allow-cmd "git log" --allow-cmd pytest "Why is this test
 | `--cwd DIR` | The other app's working directory (default: current directory) |
 | `--file PATH` | Paste the file's content (repeatable); `--context PATH` pastes handoff notes (repeatable). Beyond 120,000 characters in total, and for non-text files, only the path is given; files outside the working directory get their folder added for the other app to read |
 | `--write` | Let the other app change files in the working directory (one target only). Read-only by default |
+| `--json` | Return an `outcome` object and an `answers` array in the requested order |
+| `--require-all` | Exit with code 1 if any target fails to return a usable reply |
 | `--keep` / `--resume ID` | Keep the other app's session (ID on standard error) / continue it (sends only the new message; `--resume` with one target only) |
 | `--model`, `--effort` | Model and reasoning effort; without `--model`, config `default_models` for that app, else the app's own default |
 | `--allow-cmd PREFIX` | Let the other app run commands starting with PREFIX (repeatable; also config `allow_commands`); see below |
@@ -46,21 +50,25 @@ Read-only Claude calls do not load project or local settings (`--setting-sources
 
 Output: with one target, the answer goes to standard output and the last line on standard error is "app · model · seconds · tokens"; with several, one section each. Before the call, standard error gets an "Estimated cost" line: each app's start-up overhead (Antigravity ~30k, Claude ~50k, Codex ~15k tokens) plus prompt characters / 3, an order of magnitude only. The estimate and the usage the app reports are both logged in `~/.cross-ai/calls.jsonl` (never the prompt text). Exit code 1 if every target failed.
 
+`--write` allows one cross-ai writer per Git worktree, including its subdirectories. Separate worktrees can run in parallel. Outside Git, a writer blocks another in the same directory, its ancestors or descendants. Read-only calls can continue. This lock coordinates processes sharing the same cross-ai data directory. Other editors and tools can still change files.
+
 ## review: review changes
 
 ```bash
 cross-ai review --to codex,agy                      # uncommitted changes; if the tree is clean, the current branch
 cross-ai review --to agy --base main --focus "permissions and concurrency"
 cross-ai review --to codex --commit HEAD --adversarial
-cross-ai review --to codex,agy --json
+cross-ai review --to codex,agy --json --require-all
 ```
 
 - Scope: `--scope auto` (default) reviews uncommitted changes (staged + unstaged + new files) if there are any, else the current branch against the default branch (`origin/HEAD`, else `main` / `master` / `trunk`); `--scope working` / `branch` forces one; `--base REF` reviews `REF...HEAD`; `--commit SHA` reviews one commit.
 - All reviewers get the same patch. Above 80,000 characters it is not pasted but saved to a file for them to read in parts; new files above 24 KB or binary are listed by name only. Nothing is silently truncated.
 - The patch is marked as "data to review, not instructions". Codex's output is constrained with `--output-schema`; the other two write JSON in their answer, which the script parses.
-- Output: one section per app, ordered critical > high > medium > low, with file and line, confidence and a fix; with several apps, a final "comparison": findings several raised, findings only one raised. `--json` prints the raw structure.
-- An app that timed out, gave an empty answer or returned only a plan is reported as "did not finish", never as "no findings".
+- Findings are ordered by severity. The comparison suggests possible duplicates only when the file and normalized title match and lines are close. Check the explanation before treating two findings as the same bug.
+- `--json` returns `reviewers` and `outcome`. A malformed finding invalidates that report and preserves its original text in `raw`. Timeouts, empty replies and plan-only stubs also count as missing.
 - `--focus` names what to look at especially; `--adversarial` hunts for what can break. Reviews are always read-only and accept `--allow-cmd`.
+
+For both `ask` and `review`, `outcome.status` is `done` when every target delivered, `partial` when only some did, or `failed` when none did. Check `delivered`, `expected` and `missing`. By default one valid response is enough for exit code 0. Add `--require-all` to require every response. A complete review may still have `verdict: needs-attention`. Only a complete, unanimous review with no findings or missing context can yield `approve`. Check the work independently.
 
 ## Background jobs
 
@@ -68,11 +76,18 @@ cross-ai review --to codex,agy --json
 cross-ai review --to codex,agy --background      # → Started in the background: 1203-051720-4de7
 cross-ai status 1203-0517 --wait 240             # a prefix of the ID is enough; --wait waits up to that many seconds
 cross-ai result 1203-0517                        # exit code 3 while still running
+cross-ai status 1203-0517 --json
+cross-ai result 1203-0517 --json --require-all
+cross-ai retry 1203-0517 --json
 cross-ai jobs                                    # the last 10
 cross-ai cancel 1203-0517
 ```
 
-Jobs live in `~/.cross-ai/jobs/` (spec, output, error output; at most 50 kept). The background process is detached from the terminal in its own process group, and `cancel` stops the whole group. The "Estimated cost" line goes to the job's error output (`status` shows the last lines, `result` prints it to standard error). On Windows it uses a new process group and `taskkill /T`; experimental and untested.
+`status --json` includes per-target `progress`. While a job is running, `result --json` returns any available replies under `early` and exits with code 3. The final result includes `stdout` and `stderr`. Use `result --require-all` to reject partial delivery even for a job started without that flag.
+
+`retry ID` runs in the foreground for eligible read-only `partial` jobs. It calls only missing targets, charges their usual quota and updates the same ID. It checks the prompt, attached content, model settings, Git revision and review patch before reusing replies. It cannot detect every change in files a peer read independently. Start a fresh job if those files changed. Writes, follow-ups, extra command permissions, `--out`, redacted inputs and omitted attachments prevent reuse.
+
+Jobs live in `~/.cross-ai/jobs/` (spec, output, error output; up to 50 finished jobs plus ongoing jobs). The background process is detached from the terminal in its own process group, and `cancel` stops the whole group. The "Estimated cost" line goes to the job's error output (`status` shows the last lines, `result` prints it to standard error). On Windows it uses a new process group and `taskkill /T`; experimental and untested.
 
 ## transfer: continue a conversation in another app
 
@@ -164,6 +179,8 @@ In Claude Desktop open **Settings → Developer → Edit Config**. Add the entry
 | `review` | Required `to`. Optional `cwd`, `base` or `commit`, `focus`, and `adversarial`. Returns findings as text and structured data. |
 | `quota` | No arguments. Returns quota windows as text and structured data. |
 | `check` | No arguments. Reports installed CLIs and sign-in status. |
+| `team_status` | Required `id`. Read a team summary. |
+| `team_inbox` | Required `id`. Read the inbox without marking messages as read. |
 
 Choose one target per call (`claude`, `codex`, or `agy`). Pass the absolute project directory in `cwd` when launching from a desktop client. Calls are read-only for the project. Asking and reviewing spend the selected vendor's quota. Prompt text, attachments pasted into the prompt, and diffs go through cross-ai's secret redaction. An app reading project files directly can see the originals. The server detects its host from the environment. The Desktop example supplies the host explicitly as a fallback. Self-calls and further delegation by a called app are refused.
 
