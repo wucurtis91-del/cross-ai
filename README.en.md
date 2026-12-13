@@ -1,21 +1,35 @@
-# cross-ai
+# Cross-AI
 
-[![test](https://github.com/wucurtis91-del/cross-ai/actions/workflows/test.yml/badge.svg)](https://github.com/wucurtis91-del/cross-ai/actions/workflows/test.yml)
+[中文](README.md) · [Install](#install) · [Team guide](skills/cross-ai/references/team.en.md) · [Orca community plugin](https://orca.dev/plugins/wucurtis91-del/cross-ai-handoff) · [![Tests](https://github.com/wucurtis91-del/cross-ai/actions/workflows/test.yml/badge.svg)](https://github.com/wucurtis91-del/cross-ai/actions/workflows/test.yml)
 
-**Switch to another AI app, and it already knows what you were just doing.**
+**Give Claude Code, Codex and Antigravity a shared task list.**
 
-Lets **Claude Code, Codex and Antigravity** call each other and hand work over to each other, and know what you just discussed in the other two.
-Only each vendor's **official CLI** and your own logins: no token forwarding, no proxies, no account rotation.
+Let Claude coordinate, ask Codex to add pagination to a search API, and have Antigravity review the change. If you switch leads midway, the next agent can see who owns each task, which checks passed and what’s still open. Any of the three can lead, implement or review.
 
-Try `cross-ai team plan` for an offline preview. See the [team guide](skills/cross-ai/references/team.en.md) and [workspace and verification guide](docs/team-workspaces.en.md) for assignments, councils and parallel development.
+Cross-AI uses each provider's official CLI and your own login. Turn on [optional conversation sync](docs/sync.en.md) to bring recent context into the next app.
 
-Any client can lead. Choose project-specific authors and reviewers or use `cross-ai team route 'goal'` for offline guidance. Parallel edits can use local Orca. See [role rotation and multiple repositories](skills/cross-ai/references/orca.en.md).
+After installation, preview that assignment offline. This command makes no model calls and leaves your project files untouched.
+
+```sh
+cross-ai team plan --mode build --from claude --to codex --reviewer agy \
+  'Add pagination to the search API'
+```
 
 ![cross-ai demo: halfway through a change in Codex, you switch to Claude Code; the first message gets Codex's handoff card and a quota note attached by the hook; then the quota of all three, and the whole conversation moved to Codex](docs/demo/demo.en.gif)
 
 <sub>The terminal output in the animation is what cross-ai really prints ([docs/demo/make_demo.py](docs/demo/make_demo.py) runs it against the test fakes in a temporary folder); the conversation and quota numbers are made up.</sub>
 
-Version 0.2.1 · [Changelog](CHANGELOG.md) · [中文 README](README.md)
+[Changelog](CHANGELOG.md) · [Workspaces and verification](docs/team-workspaces.en.md) · [Switching leads across repositories](skills/cross-ai/references/orca.en.md)
+
+## Handing off work in Orca
+
+Ask the incoming agent, “What’s done, and who’s waiting for my reply?” [Cross-AI Handoff](https://orca.dev/plugins/wucurtis91-del/cross-ai-handoff) is an optional Orca community plugin. It reads the Cross-AI team’s status and the coordinator’s unread messages. Reading leaves them unread. Use the [Cross-AI CLI](skills/cross-ai/references/orca.en.md) to change leads.
+
+1. On the agent’s host, [install from the main branch](#install). Run `cross-ai mcp serve --help` and check for `--handoff-only`. The older `v0.2.1` tag lacks this option.
+2. With Orca 1.4.276 or later, follow the [plugin installation guide](https://github.com/wucurtis91-del/cross-ai-handoff#install-in-orca) to review the command and permissions. Limit access to trusted agents because results can include project paths and message text.
+3. Run `cross-ai team list --cwd . --json` in your project and give the agent an existing Cross-AI team ID. An Orca Run ID identifies a separate record.
+
+Cross-AI can also use local Orca workspaces for parallel edits without this plugin. Orca has merged our [warning about switching runs](https://github.com/stablyai/orca/pull/65977) and [correction to the MCP plugin guide](https://github.com/stablyai/orca/pull/65980).
 
 ## What it does
 

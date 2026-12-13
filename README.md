@@ -1,21 +1,35 @@
-# cross-ai
+# Cross-AI
 
-[![test](https://github.com/wucurtis91-del/cross-ai/actions/workflows/test.yml/badge.svg)](https://github.com/wucurtis91-del/cross-ai/actions/workflows/test.yml)
+[English](README.en.md) · [安装](#安装) · [团队协作](skills/cross-ai/references/team.md) · [Orca 社区插件](https://orca.dev/plugins/wucurtis91-del/cross-ai-handoff) · [![测试](https://github.com/wucurtis91-del/cross-ai/actions/workflows/test.yml/badge.svg)](https://github.com/wucurtis91-del/cross-ai/actions/workflows/test.yml)
 
-**换一家 AI，它已经知道你刚才在做什么。**
+**让 Claude Code、Codex 和 Antigravity 共用一张任务单。**
 
-让 **Claude Code、Codex、Antigravity** 三家互相调用、互相交接，并且知道你刚在另外两家聊了什么。
-只用各家**官方命令行**和你自己的登录：不转发登录令牌，不搭代理，不轮换账号。
+比如，Claude 负责协调，Codex 给搜索接口加分页，Antigravity 负责复核。中途换人带队，接手的助手能看到谁在做哪项任务、哪些检查已通过，还有什么问题等着答复。三家都可以协调、实现或复核。
 
-用 `cross-ai team plan` 离线预览分工。需要多方互评、并行开发或跨会话接手时，参阅[团队协作指南](skills/cross-ai/references/team.md)和[独立工作区与验收](docs/team-workspaces.md)。
+Cross-AI 使用各家的官方命令行和你自己的登录。需要切换应用时自动带上最近的对话背景，可以另外开启[对话同步](docs/sync.md)。
 
-三家都能协调，支持按项目指定开发和复核成员。`cross-ai team route '目标'` 离线建议分工。独立并行写入可自动使用本机 Orca，详见[换岗与跨仓库协作](skills/cross-ai/references/orca.md)。
+安装后可以先离线预览这份分工。下面的命令不会调用模型，也不会修改项目文件。
+
+```sh
+cross-ai team plan --mode build --from claude --to codex --reviewer agy \
+  '给搜索接口加分页'
+```
 
 ![cross-ai 演示：在 Codex 里改到一半，切到 Claude Code 发第一句话时，钩子自动附上 Codex 那边的交接卡和额度提醒；再看三家剩余额度，把对话整段转到 Codex](docs/demo/demo.zh.gif)
 
 <sub>动图里的终端输出是 cross-ai 真实运行出来的（[docs/demo/make_demo.py](docs/demo/make_demo.py) 用测试替身在临时目录里跑）；对话内容和额度数字是编的。</sub>
 
-版本 0.2.1 · [更新记录](CHANGELOG.md) · [English README](README.en.md)
+[更新记录](CHANGELOG.md) · [独立工作区与验收](docs/team-workspaces.md) · [换岗与跨仓库协作](skills/cross-ai/references/orca.md)
+
+## 在 Orca 里接手工作
+
+切到另一个助手时，可以先问它「哪些任务已经完成？谁在等我答复？」[Cross-AI Handoff](https://orca.dev/plugins/wucurtis91-del/cross-ai-handoff) 是可选的 Orca 社区插件。它只读取 Cross-AI 的团队状态和发给协调者的未读消息。查看消息会保留未读状态，实际换人带队仍用 [Cross-AI 命令行](skills/cross-ai/references/orca.md)。
+
+1. 在运行助手的主机上按[安装说明](#安装)获取主分支版本。运行 `cross-ai mcp serve --help`，确认有 `--handoff-only`。旧标签 `v0.2.1` 不包含这个选项。
+2. 使用 Orca 1.4.276 或更高版本，按[插件安装说明](https://github.com/wucurtis91-del/cross-ai-handoff#install-in-orca)核对命令和权限。团队数据可能含项目路径和消息正文，只给信任的助手开放。
+3. 在项目目录运行 `cross-ai team list --cwd . --json`，把已有的 Cross-AI 团队编号交给助手。Orca 的 Run 编号不能替代它。
+
+独立并行开发也可以使用本机 Orca 管理工作区，无需安装这个插件。相关的两项说明改进已合并到 Orca 主分支，分别是[切换任务组时的解绑提示](https://github.com/stablyai/orca/pull/65977)和[MCP 服务的插件开发指南纠错](https://github.com/stablyai/orca/pull/65980)。
 
 ## 能做什么
 
