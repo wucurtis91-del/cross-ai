@@ -35,7 +35,7 @@ This machine may also have local plugin targets (say, a locally running model): 
 ## Command cheat sheet
 
 ```bash
-cross-ai ask --to codex "question"                   # ask one app (read-only by default)
+cross-ai ask --to codex "question"                   # ask one app (read-only unless default_write is on)
 cross-ai ask --to codex,agy "question"               # ask several the same question, one section each
 echo "a long question" | cross-ai ask --to agy -     # read the question from standard input
 cross-ai ask --to codex --keep "first question"      # keep the session; prints its ID
@@ -56,7 +56,7 @@ cross-ai skills sync                                 # how to fill in missing sk
 cross-ai check                                       # are the three installed and logged in
 ```
 
-Common `ask` options: `--cwd DIR` (the other app's working directory), `--file PATH` (paste the file's content, repeatable), `--context PATH` (handoff notes), `--skill NAME` (attach a skill's instructions; see "The other app may not have your skills" below), `--write` (allow file changes; one target only), `--model` (default: what config `default_models` sets for that app), `--effort low|medium|high`, `--timeout SECONDS` (default 900), `--out PATH`.
+Common `ask` options: `--cwd DIR` (the other app's working directory), `--file PATH` (paste the file's content, repeatable), `--context PATH` (handoff notes), `--skill NAME` (attach a skill's instructions; see "The other app may not have your skills" below), `--write` (allow file changes; one target only), `--read-only` (read-only for this call, whatever config `default_write` says), `--model` (default: what config `default_models` sets for that app), `--effort low|medium|high`, `--timeout SECONDS` (default 900), `--out PATH`.
 
 `--allow-cmd "git log"` (for `ask` and `review`, repeatable): lets the other app run commands that start with this prefix (compared word by word, so `git log` also allows `git log --oneline`). By default Antigravity and Claude cannot run a single terminal command here; add it only when they need to run tests or look at git history themselves. Codex's read-only sandbox already runs read-only commands, so it has no effect there. In read-only mode, prefixes that can change files or run arbitrary code are refused (`rm`, `mv`, `sed`, `find`, `git push`/`commit`/`checkout`, interpreters such as `python`, file writers such as `curl`/`tar`, package installs such as `npm install`, anything containing `>` `;` `|` `&`).
 
@@ -162,7 +162,7 @@ Calling across apps always loses something: your reasoning and tool-call details
 - Only each vendor's official CLI and its own login. Never read, copy or forward any login token, run a proxy, or rotate accounts to get around quotas.
 - The app being called (environment variable `CROSS_AI_DEPTH` ≥ 1) cannot call a third app; the script blocks it.
 - Before sending, the script replaces likely secrets in the question, pasted files and patches with `[REDACTED]`; but the other app sees the originals if it reads files in the working directory itself. Do not put the user's passwords or ID numbers into a question.
-- Use `--write` only when the user clearly wants to hand the work over.
+- Use `--write` only when the user clearly wants to hand the work over. With config `default_write` set to true, asking one app is writable by default; add `--read-only` when you only want an opinion and the other app should not touch files.
 
 ## What the user just discussed in another app (sync: handoff cards, HANDOFF.md, memories)
 

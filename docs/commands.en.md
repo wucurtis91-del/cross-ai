@@ -27,7 +27,8 @@ cross-ai ask --to agy --allow-cmd "git log" --allow-cmd pytest "Why is this test
 | `--to` | Target; comma-separate to ask several at once (same input, one section each) |
 | `--cwd DIR` | The other app's working directory (default: current directory) |
 | `--file PATH` | Paste the file's content (repeatable); `--context PATH` pastes handoff notes (repeatable). Beyond 120,000 characters in total, and for non-text files, only the path is given; files outside the working directory get their folder added for the other app to read |
-| `--write` | Let the other app change files in the working directory (one target only). Read-only by default |
+| `--write` | Let the other app change files in the working directory (one target only). Read-only by default; with config `default_write` set to true, asking one app is writable by default |
+| `--read-only` | Read-only for this call, whatever config `default_write` says |
 | `--json` | Return an `outcome` object and an `answers` array in the requested order |
 | `--require-all` | Exit with code 1 if any target fails to return a usable reply |
 | `--keep` / `--resume ID` | Keep the other app's session (ID on standard error) / continue it (sends only the new message; `--resume` with one target only) |
@@ -52,7 +53,7 @@ Read-only Claude calls do not load project or local settings (`--setting-sources
 
 Output: with one target, the answer goes to standard output and the last line on standard error is "app · model · seconds · tokens"; with several, one section each. Before the call, standard error gets an "Estimated cost" line: each app's start-up overhead (Antigravity ~30k, Claude ~50k, Codex ~15k tokens) plus prompt characters / 3, an order of magnitude only. The estimate and the usage the app reports are both logged in `~/.cross-ai/calls.jsonl` (never the prompt text). Exit code 1 if every target failed.
 
-`--write` allows one cross-ai writer per Git worktree, including its subdirectories. Separate worktrees can run in parallel. Outside Git, a writer blocks another in the same directory, its ancestors or descendants. Read-only calls can continue. This lock coordinates processes sharing the same cross-ai data directory. Other editors and tools can still change files.
+`--write` allows one cross-ai writer per Git worktree, including its subdirectories. Separate worktrees can run in parallel. Outside Git, a writer blocks another in the same directory, its ancestors or descendants. Read-only calls can continue. When `default_write` made a call writable and the lock is taken, that call runs read-only instead; an explicit `--write` still fails. This lock coordinates processes sharing the same cross-ai data directory. Other editors and tools can still change files.
 
 ## review: review changes
 

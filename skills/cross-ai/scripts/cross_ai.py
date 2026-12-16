@@ -858,12 +858,38 @@ def announce_skills(skills, targets):
     note(T("附上 skill 的说明：", "Attaching skill instructions: ") + _sep().join(items))
 
 
+def resolve_write(args, targets):
+    """这次 ask 可不可以改文件，返回 (write, auto)。auto = 可写是配置项 default_write 给的，不是 --write 点名的。
+
+    --write / --read-only 写了就照办（args.write 是 True / False；MCP 的 ask 固定传 False）。都没写（None）时：
+    配置项 default_write 为 true、只交给一家、不是本机插件模型、也不是团队派单（派单自己决定哪些任务带 --write），
+    就当作 --write。几家同时问仍然只读：几家同时改同一个目录会互相覆盖。"""
+    if args.write is not None:
+        return bool(args.write), False
+    if xc.load_config().get("default_write") is not True:
+        return False, False
+    if os.environ.get("CROSS_AI_DISPATCH") or os.environ.get("CROSS_AI_TEAM_ID"):
+        return False, False
+    if len(targets) > 1:
+        note(T("同时问几家时仍是只读（免得几家同时改同一个目录）；要对方改文件，单独问一家。",
+               "Asking several apps at once stays read-only (so they do not edit the same directory at the same "
+               "time); ask one app on its own to let it change files."))
+        return False, False
+    if targets[0] in PLUGINS:
+        return False, False
+    note(T(f"按配置项 default_write，这次允许 {NAMES[targets[0]]} 改工作目录里的文件（只读加 --read-only）。",
+           f"Config default_write is on: {NAMES[targets[0]]} may change files in the working directory in this call "
+           "(add --read-only for a read-only call)."))
+    return True, True
+
+
 def cmd_ask(args, *, prompt_text=None):
     guard_depth()
     host = args.frm or detect_host()
     targets = parse_targets(args.to, host)
     if len(targets) > 1 and (args.write or args.resume):
         die(T("--write 和 --resume 只能交给一家。", "--write and --resume work with one target only."))
+    args.write, auto_write = resolve_write(args, targets)
     plug = [t for t in targets if t in PLUGINS]
     if plug:
         plugin_ask_checks(args, plug)
@@ -879,6 +905,19 @@ def cmd_ask(args, *, prompt_text=None):
     skills = resolve_skills(args.skill, host, [text] + _read_texts(args.context), auto=not args.no_auto_skill)
     if args.background and not os.environ.get(xc.JOB_ENV):  # 后台任务的工作进程里照常在前台跑
         return start_job("ask", targets, cwd, text)
+    # 写入锁在拼问题之前拿：拿不到时，配置给的可写退回只读（问题开头和附带的文件夹都跟着变），点名 --write 的报错
+    guard = contextlib.nullcontext(True)
+    if args.write:
+        guard = contextlib.ExitStack()
+        if not guard.enter_context(delivery.workspace_lock(cwd)):
+            guard.close()
+            if not auto_write:
+                die(T("已有任务正在写入这个工作区。请等它完成，或指定独立工作树。",
+                      "Another writer owns this workspace. Wait for it to finish or use a separate worktree."))
+            note(T("这个工作区已有别的任务在改文件，这次改为只读。",
+                   "Another task is already changing files in this workspace, so this call is read-only."))
+            args.write, guard = False, contextlib.nullcontext(True)
+            allow = allowed_commands(args.allow_cmd, False)
     text, redacted = scrub(text)
     sparts, sdirs, n = skill_parts(skills, host)
     redacted += n
@@ -914,11 +953,7 @@ def cmd_ask(args, *, prompt_text=None):
     prompt, _ = scrub(prompt)  # Includes filenames and paths in the assembled prompt.
     cached = delivery.replay_cache(args, targets, cwd, prompt, allow,
                                    unsafe=bool(skipped or redacted))
-    guard = delivery.workspace_lock(cwd) if args.write else contextlib.nullcontext(True)
-    with guard as acquired:
-        if not acquired:
-            die(T("已有任务正在写入这个工作区。请等它完成，或指定独立工作树。",
-                  "Another writer owns this workspace. Wait for it to finish or use a separate worktree."))
+    with guard:  # 可写时上面已经拿到了写入锁，跑完才放
         fresh = run_many([t for t in targets if t not in cached], prompt, opts_for, expected=targets, args=args)
     combined = {**cached, **{r["target"]: r for r in fresh}}
     results = [combined[t] for t in targets]
@@ -1552,6 +1587,8 @@ def cmd_retry(args):
             die(T("不能重放带写入、追问或额外命令授权的任务。", "Cannot replay writes, follow-ups or extra commands."))
         if detect_host() in spec["replay"]["missing"]:
             die(T("不要调用自己。请在原客户端补跑。", "Do not call yourself. Retry in the original client."))
+        if original.cmd == "ask":
+            original.write = False  # 补跑只读：不让配置项 default_write 把它变成写入
         original.background = False
         original._retry = spec["replay"]
         original._retry_job = spec
@@ -1801,8 +1838,13 @@ def main():
                    help=T("以 JSON 输出每家回答和交付状态", "Print replies and delivery status as JSON"))
     a.add_argument("--file", action="append", help=T("把这个文件的原文给对方（可重复）", "Paste this file's content (repeatable)"))
     a.add_argument("--context", action="append", help=T("交接说明文件（可重复）", "Handoff notes file (repeatable)"))
-    a.add_argument("--write", action="store_true",
-                   help=T("允许对方修改工作目录里的文件（默认只读）", "Let the other app modify files in the working directory (default: read-only)"))
+    wg = a.add_mutually_exclusive_group()
+    wg.add_argument("--write", action="store_const", const=True, default=None, help=T(
+        "允许对方修改工作目录里的文件（默认只读；配置项 default_write 为 true 时，只问一家就默认可写）",
+        "Let the other app modify files in the working directory (default: read-only; with config default_write "
+        "set to true, asking one app is writable by default)"))
+    wg.add_argument("--read-only", dest="write", action="store_const", const=False, help=T(
+        "这次只读，不管配置项 default_write", "Read-only for this call, whatever config default_write says"))
     a.add_argument("--keep", action="store_true",
                    help=T("保留对方的会话，之后可以 --resume 接着问", "Keep the other app's session so you can --resume it later"))
     a.add_argument("--resume", metavar=T("会话ID", "SESSION_ID"),

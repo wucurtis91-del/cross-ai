@@ -26,7 +26,7 @@ Check the configured `memory/INDEX.md` or an existing `~/AI-Shared/memory/INDEX.
 ## Boundaries
 
 - Handle simple requests yourself. Only activate paid peers for authorized work. Provide source material and constraints before revealing conclusions. Use `--file`, `--context`, and `--skill` as needed. Avoid sensitive inputs. Redaction of likely secrets only covers transmitted text. A client with file access can read originals.
-- Specify `--from claude|codex|agy` if host detection is unavailable. Never relay a second time at `CROSS_AI_DEPTH≥1`. Default to read-only. `ask --write` needs explicit delegation and one target. Never bypass approvals or publish unasked.
+- Specify `--from claude|codex|agy` if host detection is unavailable. Never relay a second time at `CROSS_AI_DEPTH≥1`. Default to read-only unless config `default_write` is true, which makes a one-target `ask` writable (the callee may change files in the working directory, and Codex keeps its plugins and automations; `--read-only` opts out). `ask --write` needs explicit delegation and one target; a user who turned on `default_write` has delegated. Never bypass approvals or publish unasked.
 - Inspect individual outcomes with `status ID --json` and `result ID --json` for `--background` calls. A `partial` result is missing required work. Check evidence, disagreements, failures, models and available usage. Obtain authorization for fixes.
 - `quota` checks usage. Get consent for the estimated cost of a transfer into Antigravity before `--confirm-cost`. Preview rules, MCP and skill updates first. Get permission before applying. Use plugin targets only when requested.
 - For flags, limits and troubleshooting see the [relay reference](references/relay.en.md) or [vendor notes](references/vendors.md).

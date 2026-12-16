@@ -35,7 +35,7 @@
 ## 命令速查
 
 ```bash
-cross-ai ask --to codex "问题"                    # 问一家（默认只读）
+cross-ai ask --to codex "问题"                    # 问一家（默认只读；开了 default_write 就可写）
 cross-ai ask --to codex,agy "问题"                # 几家同时问同一个问题，分节返回
 echo "很长的问题" | cross-ai ask --to agy -        # 问题从标准输入读
 cross-ai ask --to codex --keep "第一问"            # 留着会话，返回会话 ID
@@ -56,7 +56,7 @@ cross-ai skills sync                               # 缺的 skill 怎么补（�
 cross-ai check                                     # 三家装了没、登录了没
 ```
 
-`ask` 常用选项：`--cwd DIR`（对方的工作目录）、`--file PATH`（贴原文，可重复）、`--context PATH`（交接说明）、`--skill 名字`（附上一个 skill 的说明，见下面「对方不一定有你的 skill」）、`--write`（允许改文件，只能交给一家）、`--model`（不写就用配置项 `default_models` 给这家配的）、`--effort low|medium|high`、`--timeout 秒`（默认 900）、`--out PATH`。
+`ask` 常用选项：`--cwd DIR`（对方的工作目录）、`--file PATH`（贴原文，可重复）、`--context PATH`（交接说明）、`--skill 名字`（附上一个 skill 的说明，见下面「对方不一定有你的 skill」）、`--write`（允许改文件，只能交给一家）、`--read-only`（这次只读，不管配置项 `default_write`）、`--model`（不写就用配置项 `default_models` 给这家配的）、`--effort low|medium|high`、`--timeout 秒`（默认 900）、`--out PATH`。
 
 `--allow-cmd "git log"`（`ask` 和 `review` 都能用，可重复）：让对方运行以这段开头的命令（按词比开头，`git log` 也放行 `git log --oneline`）。Antigravity 和 Claude 默认在这里一条终端命令都跑不了，要它们自己跑测试、查 git 历史时才加；Codex 的只读沙箱本来就能跑只读命令，对它不起作用。只读时拒绝能改文件或跑任意代码的开头（`rm`、`mv`、`sed`、`find`、`git push`/`commit`/`checkout`、`python` 等解释器、`curl`/`tar` 这类写文件的、`npm install` 这类装包的、含 `>` `;` `|` `&` 的）。
 
@@ -162,7 +162,7 @@ Claude Code 里也可以直接用 Bash 的后台运行；Codex 和 Antigravity �
 - 只用各家官方命令行和它们自己的登录。不读取、不复制、不转发任何登录令牌，不搭代理，不轮换账号绕额度。
 - 被调用的一方（环境变量 `CROSS_AI_DEPTH` ≥ 1）不能再转调第三家，脚本会拦住。
 - 发出去之前，脚本会把问题、贴的文件和补丁里疑似密钥的东西换成 `[已隐去]`；但对方自己去读工作目录里的文件时看得到原文。不要把用户的密码、证件号写进问题。
-- `--write` 只在用户明确要把活交出去时用。
+- `--write` 只在用户明确要把活交出去时用。配置项 `default_write` 为 true 时，只问一家默认就可写；只要意见、不让对方动文件时加 `--read-only`。
 
 ## 用户刚在另一家聊了什么（同步：交接卡、HANDOFF.md、记忆）
 

@@ -11,6 +11,7 @@
 | `lang` | `"zh"` | 界面语言：`"en"` 是英文（环境变量 `CROSS_AI_LANG` 优先）。英文模式下发给对方的提示也是英文 |
 | `default_models` | — | `{"codex": "…", "claude": "…", "agy": "…"}`：没写 `--model` 时用（键也认 `antigravity`、`gemini`） |
 | `allow_commands` | — | 每次都放行的命令开头（字符串或列表），和 `--allow-cmd` 合并 |
+| `default_write` | `false` | `true`：`ask` 只交给一家时默认可写，同 `--write`（对方能改工作目录里的文件，Codex 的插件、apps、自动化和 MCP 服务器不再关掉）。几家同时问、`review`、团队派单和 MCP 的 `ask` 仍只读；`--read-only` 单次关掉；工作区已有写入任务时这次改为只读 |
 | `agy_seed_model` | — | `transfer --to agy` 那一次调用用的模型（没有就用 `default_models` 的 agy） |
 | `quota_warn_percent` | `15` | 额度剩到这个百分比或更少时提醒 |
 | `agy_quota_group` | `"Gemini"` | 额度提醒看 Antigravity 哪组模型（组名包含它就算；`""` 或 `null` 表示全部） |

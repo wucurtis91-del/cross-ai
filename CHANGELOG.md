@@ -2,6 +2,9 @@
 
 ## 未发布 / Unreleased
 
+- 新增配置项 `default_write`。设为 `true` 后，`ask` 只交给一家时默认可写，Codex 不再关掉插件、apps、自动化和 MCP 服务器。`--read-only` 单次改回只读。几家同时问、`review`、团队派单和 MCP 的 `ask` 仍只读；工作区已有写入任务时这次自动改为只读。
+- Add config `default_write`. When `true`, a one-target `ask` is writable by default and Codex keeps its plugins, apps, automations and MCP servers. `--read-only` opts out for one call. Several targets, `review`, team dispatches and the MCP `ask` stay read-only, and a call falls back to read-only when another writer holds the workspace.
+
 - 新增 `cross-ai mcp serve --handoff-only`。只向 MCP 客户端提供团队状态和收件箱，直接调用其他工具也会被拒绝。原命令保留全部工具。
 - Add `cross-ai mcp serve --handoff-only` for clients that only need team status and unread mail. The server rejects direct calls to other tools. The default tool set stays unchanged.
 

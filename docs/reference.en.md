@@ -11,6 +11,7 @@ Everything is optional. A missing or broken file counts as empty.
 | `lang` | `"zh"` | UI language: `"en"` for English (the `CROSS_AI_LANG` environment variable wins). In English mode, prompts sent to the other apps are English too |
 | `default_models` | — | `{"codex": "…", "claude": "…", "agy": "…"}`: used when `--model` is not given (keys `antigravity` and `gemini` work too) |
 | `allow_commands` | — | Command prefixes always allowed (string or list), merged with `--allow-cmd` |
+| `default_write` | `false` | `true`: a one-target `ask` is writable by default, like `--write` (the other app may change files in the working directory, and Codex keeps its plugins, apps, automations and MCP servers). Several targets at once, `review`, team dispatches and the MCP `ask` stay read-only; `--read-only` opts out once; if another writer holds the workspace, the call runs read-only |
 | `agy_seed_model` | — | Model for the one call `transfer --to agy` makes (else `default_models` for agy) |
 | `quota_warn_percent` | `15` | Warn when a quota window is down to this percent or less |
 | `agy_quota_group` | `"Gemini"` | Which Antigravity model group the quota note watches (matched by substring; `""` or `null` means all) |

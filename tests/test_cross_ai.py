@@ -115,6 +115,66 @@ class CrossAITest(unittest.TestCase):
     def test_write_with_several_targets_refused(self):
         self.run_xai("ask", "--to", "codex,agy", "--write", "x", check=2)
 
+    # ---------------------------------------------------------------- 配置项 default_write
+    def default_write(self):
+        cfg = self.home / ".cross-ai" / "config.json"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(json.dumps({"default_write": True}))
+
+    def test_default_write_makes_single_ask_writable_with_tools(self):
+        self.default_write()
+        p = self.run_xai("ask", "--to", "codex", "--from", "claude", "do it", check=0)
+        self.assertIn("FAKE-CODEX sandbox=workspace-write", p.stdout)
+        self.assertIn("default_write", p.stderr)
+        argv = self.calls("codex")[0]["argv"]
+        self.assertFalse(any(x.startswith(("features.", "mcp_servers.")) for x in argv))
+        self.assertEqual(self.calls("codex", mcp=True), [])
+        self.run_xai("ask", "--to", "agy", "--from", "claude", "do it", check=0)
+        self.assertIn("accept-edits", self.calls("agy")[0]["argv"])
+        self.run_xai("ask", "--to", "claude", "--from", "codex", "do it", check=0)
+        argv = self.calls("claude")[0]["argv"]
+        self.assertIn("acceptEdits", argv)
+        self.assertNotIn("--setting-sources", argv)
+
+    def test_read_only_flag_overrides_default_write(self):
+        self.default_write()
+        p = self.run_xai("ask", "--to", "codex", "--from", "claude", "--read-only", "look", check=0)
+        self.assertIn("FAKE-CODEX sandbox=read-only", p.stdout)
+        self.assertNotIn("default_write", p.stderr)
+        self.assertIn("features.plugins=false", self.calls("codex")[0]["argv"])
+        self.run_xai("ask", "--to", "codex", "--write", "--read-only", "x", check=2)
+
+    def test_without_config_ask_stays_read_only(self):
+        p = self.run_xai("ask", "--to", "codex", "--from", "claude", "look", check=0)
+        self.assertIn("FAKE-CODEX sandbox=read-only", p.stdout)
+        self.assertNotIn("default_write", p.stderr)
+
+    def test_default_write_keeps_several_targets_read_only(self):
+        self.default_write()
+        p = self.run_xai("ask", "--to", "codex,agy", "--from", "claude", "compare", check=0)
+        self.assertIn("sandbox=read-only", p.stdout)
+        self.assertIn("mode=plan", p.stdout)
+        self.assertIn("只读", p.stderr)
+
+    def test_default_write_does_not_widen_team_dispatch(self):
+        self.default_write()
+        p = self.run_xai("ask", "--to", "codex", "--from", "claude", "look", env_extra={"CROSS_AI_DISPATCH": "d1"},
+                         check=0)
+        self.assertIn("FAKE-CODEX sandbox=read-only", p.stdout)
+
+    def test_default_write_falls_back_to_read_only_when_workspace_busy(self):
+        self.default_write()
+        locks = self.home / ".cross-ai" / "locks"
+        locks.mkdir(parents=True, exist_ok=True)
+        (locks / "other.writer").write_text(json.dumps({"pid": os.getpid(), "cwd": str(self.home.resolve()), "git": False}))
+        p = self.run_xai("ask", "--to", "codex", "--from", "claude", "do it", check=0)
+        self.assertIn("FAKE-CODEX sandbox=read-only", p.stdout)
+        self.assertIn("改为只读", p.stderr)
+        self.assertIn("features.plugins=false", self.calls("codex")[0]["argv"])
+        p = self.run_xai("ask", "--to", "codex", "--from", "claude", "--write", "do it", check=2)  # 点名的照样报错
+        self.assertIn("写入", p.stderr)
+        self.assertEqual(len(self.calls("codex")), 1)
+
     def test_agy_plan_stub_is_incomplete_not_success(self):
         p = self.run_xai("ask", "--to", "agy", "STUB-PLEASE", check=1)
         self.assertIn("Proceed", p.stderr)

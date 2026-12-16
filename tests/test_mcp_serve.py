@@ -140,6 +140,8 @@ class ServerTest(unittest.TestCase):
         proj = self.home / "project"
         proj.mkdir()
         (proj / "notes.txt").write_text("notes: sk-ant-abcdefghijklmnopqrstu")
+        (self.home / ".cross-ai").mkdir(exist_ok=True)  # the MCP ask stays read-only even with default_write on
+        (self.home / ".cross-ai" / "config.json").write_text('{"default_write": true}')
         replies = self.exchange(call(2, "ask", to="codex", prompt="-", files=["notes.txt"],
                                      cwd=str(proj), model="test-model", effort="high", timeout=10),
                                 request(3, "ping"))
