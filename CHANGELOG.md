@@ -2,6 +2,9 @@
 
 ## 未发布 / Unreleased
 
+- Claude Code 现在可直接用 `WebSearch` 和 `WebFetch` 查阅公开网页，只读和带 `--allow-cmd` 的调用也支持。文件和命令权限保持不变。
+- Claude Code can now use `WebSearch` and `WebFetch` for public web research, including read-only calls and calls with `--allow-cmd`. File and shell permissions stay the same.
+
 - 新增配置项 `default_write`。设为 `true` 后，`ask` 只交给一家时默认可写，Codex 不再关掉插件、apps、自动化和 MCP 服务器。`--read-only` 单次改回只读。几家同时问、`review`、团队派单和 MCP 的 `ask` 仍只读；工作区已有写入任务时这次自动改为只读。
 - Add config `default_write`. When `true`, a one-target `ask` is writable by default and Codex keeps its plugins, apps, automations and MCP servers. `--read-only` opts out for one call. Several targets, `review`, team dispatches and the MCP `ask` stay read-only, and a call falls back to read-only when another writer holds the workspace.
 

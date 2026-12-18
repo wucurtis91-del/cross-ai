@@ -24,6 +24,11 @@ def is_mcp_call(argv):
     return argv[:1] == ["mcp"]
 
 
+def claude_allowed_tools(argv):
+    """Collect the permission rules sent to the non-interactive Claude client."""
+    return [argv[i + 1] for i, flag in enumerate(argv) if flag == "--allowedTools"]
+
+
 class CrossAITest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -86,9 +91,19 @@ class CrossAITest(unittest.TestCase):
         f = self.home / "notes.md"
         f.write_text("# notes\nimportant fact\n")
         p = self.run_xai("ask", "--to", "claude", "--file", str(f), "-", stdin="what is in the file?", check=0)
-        self.assertIn("FAKE-CLAUDE tools=Read,Grep,Glob", p.stdout)
+        self.assertIn("FAKE-CLAUDE tools=Read,Grep,Glob,WebSearch,WebFetch", p.stdout)
         argv = self.calls("claude")[0]["argv"]
         self.assertIn("--no-session-persistence", argv)
+        self.assertIn("--strict-mcp-config", argv)
+
+    def test_claude_read_only_can_search_and_fetch_without_shell_or_edits(self):
+        self.default_write()
+        self.run_xai("ask", "--to", "claude", "--from", "codex", "--read-only", "research", check=0)
+        argv = self.calls("claude")[0]["argv"]
+        self.assertCountEqual(argv[argv.index("--tools") + 1].split(","),
+                              ["Read", "Grep", "Glob", "WebSearch", "WebFetch"])
+        self.assertCountEqual(claude_allowed_tools(argv), ["WebSearch", "WebFetch"])
+        self.assertNotIn("acceptEdits", argv)
         self.assertIn("--strict-mcp-config", argv)
 
     def test_write_mode_flags(self):
@@ -135,6 +150,8 @@ class CrossAITest(unittest.TestCase):
         argv = self.calls("claude")[0]["argv"]
         self.assertIn("acceptEdits", argv)
         self.assertNotIn("--setting-sources", argv)
+        self.assertNotIn("--tools", argv)
+        self.assertCountEqual(claude_allowed_tools(argv), ["WebSearch", "WebFetch"])
 
     def test_read_only_flag_overrides_default_write(self):
         self.default_write()
@@ -307,16 +324,20 @@ class CrossAITest(unittest.TestCase):
         self.assertIn("除了改文件，只能运行", argv[-1])
 
     def test_allow_cmd_claude_read_only(self):
-        p = self.run_xai("ask", "--to", "claude", "--allow-cmd", "git log", "--allow-cmd", "rg", "q", check=0)
-        self.assertIn("FAKE-CLAUDE tools=Read,Grep,Glob,Bash allowed=Read|Grep|Glob|Bash(git log:*)|Bash(rg:*)", p.stdout)
+        self.run_xai("ask", "--to", "claude", "--allow-cmd", "git log", "--allow-cmd", "rg", "q", check=0)
         argv = self.calls("claude")[0]["argv"]
+        self.assertCountEqual(argv[argv.index("--tools") + 1].split(","),
+                              ["Read", "Grep", "Glob", "WebSearch", "WebFetch", "Bash"])
+        self.assertCountEqual(claude_allowed_tools(argv),
+                              ["Read", "Grep", "Glob", "WebSearch", "WebFetch", "Bash(git log:*)", "Bash(rg:*)"])
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")  # 没批准的拒绝，压过用户的默认模式
         self.assertNotIn("acceptEdits", argv)
 
     def test_allow_cmd_claude_write_mode(self):
-        p = self.run_xai("ask", "--to", "claude", "--write", "--allow-cmd", "npm test", "q", check=0)
-        self.assertIn("tools=all allowed=Bash(npm test:*)", p.stdout)
+        self.run_xai("ask", "--to", "claude", "--write", "--allow-cmd", "npm test", "q", check=0)
         argv = self.calls("claude")[0]["argv"]
+        self.assertNotIn("--tools", argv)
+        self.assertCountEqual(claude_allowed_tools(argv), ["WebSearch", "WebFetch", "Bash(npm test:*)"])
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "acceptEdits")
 
     def test_allow_cmd_is_a_no_op_for_codex(self):

@@ -42,7 +42,8 @@
 | 用途 | 参数 |
 |---|---|
 | JSON 输出 | `--output-format json`（回答在 `result`，会话在 `session_id`，用量在 `usage`、`modelUsage`） |
-| 只读 | `--tools Read,Grep,Glob --setting-sources user`（不读项目和本地设置：`-p` 不弹信任提示，仓库里的钩子会照跑）；加了 `--allow-cmd` 时改用 `--restricted`（不读任何设置文件，`env` / `apiKeyHelper` 由 cross-ai 转交） |
+| 只读 | `--tools Read,Grep,Glob,WebSearch,WebFetch --setting-sources user`（不读项目和本地设置：`-p` 不弹信任提示，仓库里的钩子会照跑）；加了 `--allow-cmd` 时改用 `--restricted`（不读任何设置文件，`env` / `apiKeyHelper` 由 cross-ai 转交） |
+| 网页查询 | 只读和可写都加 `--allowedTools WebSearch --allowedTools WebFetch`，允许非交互查询公开网页。只读加 `--allow-cmd` 时，工具列表会多出 `Bash`，仍只允许指定的命令前缀 |
 | 可写 | `--permission-mode acceptEdits` |
 | 不留会话 | `--no-session-persistence`（`--keep` 时去掉） |
 | 接着问 | `--resume <会话ID>` |

@@ -386,15 +386,21 @@ def run_claude(prompt, o):
         cmd += ["--resume", o.resume]
     elif not o.keep:
         cmd.append("--no-session-persistence")
+    # --tools 决定模型能看到什么。-p 无法交互确认，还需用 --allowedTools 放行网页查询。
+    web_tools = ("WebSearch", "WebFetch")
+    allowed = web_tools
     if o.write:
         cmd += ["--permission-mode", "acceptEdits"]
-    elif not o.allow:
-        cmd += ["--tools", "Read,Grep,Glob"]
     else:
-        # 放行了命令：工具里加上 Bash，但只预先批准读文件和这几个开头的命令；dontAsk = 没批准的直接拒绝，
-        # 也压过用户设置里的默认模式（比如 bypassPermissions）
-        cmd += ["--tools", "Read,Grep,Glob,Bash", "--permission-mode", "dontAsk"]
-        cmd += [x for t in ("Read", "Grep", "Glob") for x in ("--allowedTools", t)]
+        tools = ("Read", "Grep", "Glob") + web_tools
+        if o.allow:
+            # dontAsk 会拒绝未预批的工具。放行文件和网页工具，Bash 只批下方指定的命令前缀。
+            allowed = tools
+            tools += ("Bash",)
+            cmd += ["--permission-mode", "dontAsk"]
+        cmd += ["--tools", ",".join(tools)]
+    for tool in allowed:
+        cmd += ["--allowedTools", tool]
     for a in o.allow:
         cmd += ["--allowedTools", f"Bash({a}:*)"]
     if o.allow:

@@ -99,7 +99,7 @@ Every command and option: [docs/commands.en.md](docs/commands.en.md).
 ## Principles
 
 - **Official CLIs and their own logins only**: login tokens are never read or forwarded; no proxies, no account rotation.
-- **Read-only by default**: the other app may change files only with an explicit `--write`, and only one app at a time; reviews are always read-only.
+- **Read-only by default**. A single-target ask can edit files with `--write` or the `default_write` setting. Reviews are always read-only. Claude Code can search and read public web pages even in read-only mode.
 - **Likely secrets are removed before anything is sent**: things that look like API keys or private keys in the question, attached files or patch become `[REDACTED]`.
 - **An unfinished review is not a clean review**: timeouts, empty answers and plans-instead-of-answers are reported as "did not finish".
 - **Your config is backed up before any change**, everything that can be previewed is previewed first, and hand edits are never overwritten.

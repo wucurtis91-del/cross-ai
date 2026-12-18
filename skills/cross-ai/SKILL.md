@@ -28,6 +28,7 @@ description: Claude Code、Codex、Antigravity 互相提问、审查、转移对
 ## 调用边界
 
 - 没有要求协作时，简单任务自行处理。单次提问默认只读；配置项 `default_write` 为 true 时只问一家默认可写（对方能改工作目录里的文件，Codex 也不再关掉插件和自动化），只读加 `--read-only`。把原材料和约束发过去，别先给自己的结论。`--file` 附原文，`--context` 交接，`--skill` 补说明。避免发送敏感资料。脚本会隐去疑似密钥，对方直接读文件仍可能看到原文。
+- 请 Claude Code 查公开网页时可直接用 `--read-only`，内置的 `WebSearch` 和 `WebFetch` 均可用，无需放开写入或命令权限。搜索词和网址里不要带私密信息。
 - `--to` 只选别家，未知宿主时补 `--from claude|codex|agy`。被调方 `CROSS_AI_DEPTH≥1` 不能再转调。普通 `ask --write` 只给一家，明确授权后使用；用户开了 `default_write` 就算已授权。团队各写入任务有独立目录，禁止绕开审批、代为发布或消耗未经授权的额度。
 - 后台调用加 `--background`，用 `status ID --json` 和 `result ID --json` 核对每家结果。`partial` 表示未收齐。检查原始证据并明确披露失败、分歧、模型和可用的用量记录。审查建议要逐条核对，获得修复授权后才改。
 - `quota` 只查额度。转到 Antigravity 会调用模型，预览并征得费用同意后才加 `--confirm-cost`。配置、规则、MCP、技能同步先预演，再经同意执行。插件目标按用户点名调用。
