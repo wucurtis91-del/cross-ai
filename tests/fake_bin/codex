@@ -57,6 +57,26 @@ if a[:1] == ["exec"]:
         sb = a[a.index("-s") + 1] if "-s" in a else "?"
         ans = f"FAKE-CODEX sandbox={sb} secret_leaked={'sk-ant-' in prompt} :: {prompt.splitlines()[-1][:60]}"
     open(out, "w").write(ans)
+    if "--json" in a:
+        # 和真的一样：标准输出一行一个事件，不打印模型名、会话号那几行；整轮结束才给用量。
+        # FAKE_STREAM_DELAY 控制事件间隔（测输出速度），中间那段算作跑命令的时间
+        import time
+        delay = float(os.environ.get("FAKE_STREAM_DELAY") or 0)
+        out_tokens = int(os.environ.get("FAKE_OUT_TOKENS") or 34)
+
+        def emit(obj, wait=0.0):
+            if wait:
+                time.sleep(wait)
+            print(json.dumps(obj), flush=True)
+
+        emit({"type": "thread.started", "thread_id": "11111111-2222-3333-4444-555555555555"})
+        emit({"type": "turn.started"})
+        emit({"type": "item.started", "item": {"id": "item_0", "type": "command_execution", "status": "in_progress"}}, delay)
+        emit({"type": "item.completed", "item": {"id": "item_0", "type": "command_execution", "status": "completed"}}, delay)
+        emit({"type": "item.completed", "item": {"id": "item_1", "type": "agent_message", "text": ans}}, delay)
+        emit({"type": "turn.completed", "usage": {"input_tokens": 1234 - out_tokens, "cached_input_tokens": 0,
+                                                   "output_tokens": out_tokens, "reasoning_output_tokens": 0}})
+        sys.exit(0)
     print("model: fake-codex-model", file=sys.stderr)
     if "--ephemeral" not in a:
         print("session id: 11111111-2222-3333-4444-555555555555", file=sys.stderr)

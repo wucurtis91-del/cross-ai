@@ -61,6 +61,9 @@ class CrossAITest(unittest.TestCase):
 
     # ---------------------------------------------------------------- ask
     def test_ask_codex_read_only_by_default(self):
+        # codex exec --json 不打印模型名：从 $CODEX_HOME/config.toml 最上面的 model 读
+        (self.home / ".codex").mkdir(exist_ok=True)
+        (self.home / ".codex" / "config.toml").write_text('model = "fake-codex-model"\n\n[profiles.x]\nmodel = "other"\n')
         p = self.run_xai("ask", "--to", "codex", "--from", "claude", "hello there", check=0)
         self.assertIn("FAKE-CODEX sandbox=read-only", p.stdout)
         self.assertIn("Codex · 模型 fake-codex-model", p.stderr)

@@ -2,6 +2,9 @@
 
 ## 未发布 / Unreleased
 
+- `ask` 的结果行显示输出速度（tok/s），算法与 Antigravity 的 agy-powertools 插件一致。Claude Code 和 Antigravity 从第一个字算起，太短的请求和 Codex（`exec --json` 没有逐次请求的计时，按整轮时间扣掉工具耗时）标「含等首字」。速度写进 `calls.jsonl`，并按会话存到数据目录的 `speed/`，QuotaIsland 读它显示在任务行上。Claude Code 改用 `stream-json` 输出，Codex 加 `--json`，答复内容不变。
+- The `ask` result line shows output speed (tok/s), computed like the agy-powertools plugin for Antigravity. Claude Code and Antigravity count from the first token; very short requests and Codex (whose `exec --json` has no per-request timing, so the turn time minus tool time is used) are marked as including the wait for the first token. Speed goes into `calls.jsonl` and into `speed/` in the data directory, one file per session, which QuotaIsland shows on its task rows. Claude Code now runs with `stream-json` output and Codex with `--json`; replies are unchanged.
+
 - Claude Code 现在可直接用 `WebSearch` 和 `WebFetch` 查阅公开网页，只读和带 `--allow-cmd` 的调用也支持。文件和命令权限保持不变。
 - Claude Code can now use `WebSearch` and `WebFetch` for public web research, including read-only calls and calls with `--allow-cmd`. File and shell permissions stay the same.
 

@@ -25,7 +25,7 @@
 
 环境变量：`CROSS_AI_HOME`（数据目录，默认 `~/.cross-ai`）、`CROSS_AI_LANG`（`en` / `zh`）、`CODEX_HOME`（默认 `~/.codex`）、`CROSS_AI_CODEXBAR`（CodexBar 命令行装在别处时）、`CROSS_AI_DEPTH`（cross-ai 自己设给子进程，≥ 1 时不能再转调）。
 
-数据目录里还有：`calls.jsonl`（调用记录）、`jobs/`、`quota/`、`transfers/`（给 Antigravity 读的记录，最多留 20 份）、`sync/`（同步状态、交接卡数据、锁）、`rules.md`、`skill-en/`、`backups/skills/`（`skills sync` 换下来的 skill）、`plugins/`（本机插件目标，见下）。
+数据目录里还有：`calls.jsonl`（调用记录）、`jobs/`、`quota/`、`transfers/`（给 Antigravity 读的记录，最多留 20 份）、`sync/`（同步状态、交接卡数据、锁）、`rules.md`、`skill-en/`、`backups/skills/`（`skills sync` 换下来的 skill）、`plugins/`（本机插件目标，见下）、`speed/`（各会话的输出速度，QuotaIsland 读，留一天）。
 
 ## 本机插件目标：`~/.cross-ai/plugins/*.py`
 

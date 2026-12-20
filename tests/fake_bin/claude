@@ -38,7 +38,35 @@ if "-p" in a:
         res = (f"FAKE-CLAUDE tools={tools}" + (f" allowed={'|'.join(allowed)}" if allowed else "")
                + "".join(f" env[{k}]={os.environ.get(k)}" for k in os.environ.get("FAKE_ECHO_ENV", "").split(",") if k)
                + f" :: {prompt.splitlines()[-1][:60]}")
-    print(json.dumps({"result": res, "is_error": False, "session_id": "claude-sess-1",
-                      "modelUsage": {"fake-claude": {}}, "usage": {"input_tokens": 5, "output_tokens": 7}}))
+    out_tokens = int(os.environ.get("FAKE_OUT_TOKENS") or 7)
+    result = {"result": res, "is_error": False, "session_id": "claude-sess-1",
+              "modelUsage": {"fake-claude": {}}, "usage": {"input_tokens": 5, "output_tokens": out_tokens}}
+    fmt = a[a.index("--output-format") + 1] if "--output-format" in a else "text"
+    if fmt != "stream-json":
+        print(json.dumps(result))
+        sys.exit(0)
+    # 和真的一样：一行一个事件；--include-partial-messages 时带 stream_event。FAKE_STREAM_DELAY 控制事件间隔（测输出速度）
+    import time
+    delay = float(os.environ.get("FAKE_STREAM_DELAY") or 0)
+    partial = "--include-partial-messages" in a
+
+    def emit(obj, wait=0.0):
+        if wait:
+            time.sleep(wait)
+        print(json.dumps(dict(obj, session_id="claude-sess-1")), flush=True)
+
+    emit({"type": "system", "subtype": "init", "model": "fake-claude"})
+    emit({"type": "system", "subtype": "status", "status": "requesting"})
+    if partial:
+        ev = lambda e: {"type": "stream_event", "event": e, "parent_tool_use_id": None}
+        emit(ev({"type": "message_start", "message": {"id": "msg_1", "usage": {"output_tokens": 1}}}), delay)
+        emit(ev({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}))
+        emit(ev({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": res}}), delay)
+        emit(ev({"type": "content_block_stop", "index": 0}), delay)
+        emit(ev({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": out_tokens}}))
+        emit(ev({"type": "message_stop"}))
+    emit({"type": "assistant", "message": {"id": "msg_1", "content": [{"type": "text", "text": res}],
+                                           "usage": {"output_tokens": out_tokens}}})
+    emit(dict(result, type="result", subtype="success"))
     sys.exit(0)
 print("unknown", a, file=sys.stderr); sys.exit(2)

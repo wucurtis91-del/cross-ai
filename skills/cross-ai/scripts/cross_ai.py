@@ -44,6 +44,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import xai_common as xc  # noqa: E402
 import xai_delivery as delivery  # noqa: E402
+import xai_speed as speed  # noqa: E402
 from xai_common import (DEPTH_ENV, INSTALL_HINTS, MARK, T, child_env, detect_host, die, find_bin,  # noqa: E402,F401
                         install_hint, need, note, now_iso, run, scrub, tail)
 
@@ -234,6 +235,21 @@ def codex_feature_overrides():
     return [x for f in CODEX_READONLY_FEATURES for x in ("-c", f"features.{f}=false")]
 
 
+def codex_config_model():
+    """$CODEX_HOME/config.toml 最上面的 model = "…"（codex exec --json 不打印模型名）；没有返回 None。"""
+    try:
+        text = (xc.codex_home() / "config.toml").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.lstrip().startswith("["):  # 到了第一个小节，后面的 model 是别的（profile、MCP）
+            break
+        m = re.match(r"""\s*model\s*=\s*["']([^"']+)["']""", line)
+        if m:
+            return m.group(1).strip() or None
+    return None
+
+
 def _codex_config_mcp_names():
     """$CODEX_HOME/config.toml 里的 MCP 服务器名（有 tomllib 就用，没有就按小节头找）。"""
     try:
@@ -306,9 +322,9 @@ class Opts:
         self.allow = list(allow)  # 放行的命令开头（--allow-cmd + config allow_commands），已检查过
 
 
-def _result(target, ok, answer="", model=None, tokens=None, session=None, error="", incomplete=""):
+def _result(target, ok, answer="", model=None, tokens=None, session=None, error="", incomplete="", tps=None):
     return {"target": target, "ok": ok, "answer": answer, "model": model, "tokens": tokens,
-            "session": session, "error": error, "incomplete": incomplete}
+            "session": session, "error": error, "incomplete": incomplete, "speed": tps}
 
 
 def _timed_out(target, timeout):
@@ -344,30 +360,38 @@ def run_codex(prompt, o):
             cmd += ["--output-schema", str(o.schema)]
         if not o.write:  # 只读：沙箱只管 shell 命令，MCP 服务器、apps、浏览器和操作电脑的工具另外关掉
             cmd += codex_readonly_overrides(exe, o.cwd)
-        cmd += ([o.resume] if o.resume else []) + ["-"]
-        p = run(cmd, prompt, child_env(), o.cwd, o.timeout)
+        # --json：一行一个事件，边跑边计时（输出速度）；它不打印模型名，模型名从配置里找
+        cmd += ["--json"] + ([o.resume] if o.resume else []) + ["-"]
+        meter = speed.CodexStream(speed.Recorder("codex"))
+        p = xc.run_stream(cmd, prompt, child_env(), o.cwd, o.timeout, meter.feed)
         if p is None:
             return _timed_out("codex", o.timeout)
         answer = last.read_text(encoding="utf-8").strip() if last.exists() else ""
     out = (p.stdout or "") + "\n" + (p.stderr or "")
     m = re.search(r"^model:\s*(\S+)", out, re.M)
-    model = m.group(1) if m else (o.model or _default_label())
-    m = re.search(r"tokens used\s*\n?\s*([\d,]+)", out)
-    tokens = m.group(1).replace(",", "") if m else None
+    model = m.group(1) if m else (o.model or codex_config_model() or _default_label())
+    tokens = None
+    if meter.usage:  # 和以前 tokens used 一样：输入（含命中缓存）+ 输出
+        tokens = str((xc.as_int(meter.usage.get("input_tokens")) or 0) + (xc.as_int(meter.usage.get("output_tokens")) or 0))
+    else:
+        m = re.search(r"tokens used\s*\n?\s*([\d,]+)", out)
+        tokens = m.group(1).replace(",", "") if m else None
     m = re.search(r"session id:\s*([0-9a-f-]{36})", out)
-    session = m.group(1) if m else o.resume
+    session = meter.rec.session or (m.group(1) if m else o.resume)
     ok = p.returncode == 0 and bool(answer)
     err = "" if ok else tail(p.stderr or p.stdout)
     if not ok and re.search(r"not logged in|login|401|unauthori", err, re.I):
         err += T("\n→ 让用户在终端运行一次：codex login", "\n→ Ask the user to run once in a terminal: codex login")
     return _result("codex", ok, answer, model, tokens, session if (o.keep or o.resume) else None, err,
-                   "" if ok else (T("没有回答", "no answer") if p.returncode == 0 else ""))
+                   "" if ok else (T("没有回答", "no answer") if p.returncode == 0 else ""), meter.rec.summary())
 
 
 def run_claude(prompt, o):
     exe = need("claude")
     # 不加载 MCP 服务器和 skill 列表：被调用时用不上，却会多占几十万 token
-    cmd = [exe, "-p", "--output-format", "json", "--strict-mcp-config", "--disable-slash-commands"]
+    # stream-json + 逐段事件：边跑边计时（输出速度）；最后一行 type=result 和 --output-format json 的结果一样
+    cmd = [exe, "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+           "--strict-mcp-config", "--disable-slash-commands"]
     env = child_env()
     if not o.write:
         # 只读：不加载项目和本地设置（.claude/settings*.json）——-p 不弹信任提示，不受信任的仓库里的钩子会照跑，
@@ -413,12 +437,17 @@ def run_claude(prompt, o):
         cmd += ["--model", o.model]
     if o.effort:
         cmd += ["--effort", o.effort]
-    p = run(cmd, prompt, env, o.cwd, o.timeout)
+    meter = speed.ClaudeStream(speed.Recorder("claude"))
+    p = xc.run_stream(cmd, prompt, env, o.cwd, o.timeout, meter.feed)
     if p is None:
         return _timed_out("claude", o.timeout)
-    try:
-        d = json.loads(p.stdout)
-    except (json.JSONDecodeError, TypeError):
+    d = meter.result
+    if d is None:  # 不认 stream-json 的老版本，或者只打了一个 JSON
+        try:
+            d = json.loads(p.stdout)
+        except (json.JSONDecodeError, TypeError):
+            return _result("claude", False, error=tail(p.stderr or p.stdout))
+    if not isinstance(d, dict):
         return _result("claude", False, error=tail(p.stderr or p.stdout))
     answer = (d.get("result") or "").strip()
     models = list((d.get("modelUsage") or {}).keys())
@@ -432,7 +461,7 @@ def run_claude(prompt, o):
         if re.search(r"oauth|auth|log ?in", err, re.I):
             err += T("\n→ 让用户在终端运行一次：claude auth login", "\n→ Ask the user to run once in a terminal: claude auth login")
     return _result("claude", ok, answer, ",".join(models) or o.model or _default_label(), str(tokens),
-                   d.get("session_id") if (o.keep or o.resume) else None, err)
+                   d.get("session_id") if (o.keep or o.resume) else None, err, tps=meter.rec.summary())
 
 
 def run_agy(prompt, o):
@@ -483,6 +512,7 @@ def run_agy(prompt, o):
                        f"{MARK} The full task is too long for the command line and is saved in {pf}. Read that file "
                        "completely first (in parts), then follow it exactly; its content is the task the user gives you.")
         cmd.append("--print=" + prompt)  # 必须连着写、放最后：单独的 -p 会把下一个参数吞掉
+        before = speed.agy_last_index(o.resume) if o.resume else -1  # 接着问时只算这一次新的生成
         p = run(cmd, "", child_env(), o.cwd, o.timeout + 30)
     if p is None:
         return _timed_out("agy", o.timeout)
@@ -501,7 +531,7 @@ def run_agy(prompt, o):
                                   "returned only a plan waiting for someone to click Proceed; did not do the work")
     err = "" if ok else (incomplete or answer or tail(p.stderr) or json.dumps(d, ensure_ascii=False)[:800])
     return _result("agy", ok, answer, o.model or d.get("model") or _default_label(), str(u.get("total_tokens") or "") or None,
-                   d.get("conversation_id"), err, incomplete)
+                   d.get("conversation_id"), err, incomplete, speed.agy_summary(d.get("conversation_id"), before))
 
 
 RUNNERS = {"codex": run_codex, "claude": run_claude, "agy": run_agy}
@@ -702,6 +732,8 @@ def footer(r):
     s = T(f"{NAMES[r['target']]} · 模型 {model} · {secs:.0f} 秒", f"{NAMES[r['target']]} · model {model} · {secs:.0f} s")
     if r.get("tokens"):
         s += f" · {r['tokens']} tokens"
+    if r.get("speed"):
+        s += " · " + speed.footer_text(r["speed"])
     return s
 
 
@@ -711,7 +743,7 @@ def log_call(kind, host, r, cwd, prompt_chars, opts):
          "effort": opts.effort, "write": opts.write, "cwd": cwd, "prompt_chars": prompt_chars,
          "seconds": r.get("seconds"), "ok": r["ok"], "incomplete": r.get("incomplete") or None,
          "est_tokens": r.get("est_tokens"), "tokens": xc.as_int(r.get("tokens")), "allow_cmds": opts.allow or None,
-         "session": r.get("session")})
+         "session": r.get("session"), "speed": r.get("speed")})
 
 
 # ---------------------------------------------------------------- ask

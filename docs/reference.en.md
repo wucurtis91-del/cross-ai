@@ -25,7 +25,7 @@ Everything is optional. A missing or broken file counts as empty.
 
 Environment variables: `CROSS_AI_HOME` (data directory, default `~/.cross-ai`), `CROSS_AI_LANG` (`en` / `zh`), `CODEX_HOME` (default `~/.codex`), `CROSS_AI_CODEXBAR` (if the CodexBar CLI lives elsewhere), `CROSS_AI_DEPTH` (set by cross-ai for child processes; ≥ 1 means no further calls).
 
-The data directory also holds `calls.jsonl` (call log), `jobs/`, `quota/`, `transfers/` (transcripts for Antigravity to read; the latest 20 are kept), `sync/` (sync state, card data, locks), `rules.md`, `skill-en/` `backups/skills/` (skills replaced by `skills sync`) and `plugins/` (local plugin targets, below).
+The data directory also holds `calls.jsonl` (call log), `jobs/`, `quota/`, `transfers/` (transcripts for Antigravity to read; the latest 20 are kept), `sync/` (sync state, card data, locks), `rules.md`, `skill-en/` `backups/skills/` (skills replaced by `skills sync`) and `plugins/` (local plugin targets, below) and `speed/` (per-session output speed for QuotaIsland, kept one day).
 
 ## Local plugin targets: `~/.cross-ai/plugins/*.py`
 

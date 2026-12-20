@@ -331,6 +331,51 @@ def run(cmd, stdin_text, env, cwd, timeout):
         return None
 
 
+def run_stream(cmd, stdin_text, env, cwd, timeout, on_line):
+    """和 run 一样跑子进程、拿回全部输出，另外标准输出每收到一行就交给 on_line(行, 收到时的 time.time())，
+    用来边跑边计时（输出速度）。on_line 出错不影响结果；超时杀掉子进程、返回 None。"""
+    import threading
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, env=env, cwd=cwd, bufsize=1)
+    out, err = [], []
+
+    def feed_stdin():
+        try:
+            if stdin_text:
+                p.stdin.write(stdin_text)
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            with contextlib.suppress(OSError, ValueError):
+                p.stdin.close()
+
+    def read_stdout():
+        for line in p.stdout:
+            out.append(line)
+            try:
+                on_line(line, time.time())
+            except Exception:  # noqa: BLE001 —— 计时出问题不能影响调用本身
+                pass
+
+    def read_stderr():
+        err.append(p.stderr.read())
+
+    threads = [threading.Thread(target=f, daemon=True) for f in (feed_stdin, read_stdout, read_stderr)]
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + timeout
+    try:
+        p.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            p.wait(timeout=5)
+        return None
+    for t in threads:  # 子进程退出后把管道里剩下的读完
+        t.join(timeout=max(5.0, deadline - time.monotonic()))
+    return subprocess.CompletedProcess(cmd, p.returncode, "".join(out), "".join(err))
+
+
 def now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
